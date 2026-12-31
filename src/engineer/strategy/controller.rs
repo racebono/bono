@@ -1543,7 +1543,8 @@ impl StrategyController {
         // "automatic" jargon with actionable push/save verdict, margin, and nearest rival <= 5 s).
         // Hold briefly until `fresh_strategy` arrives (worker clears published state on pit
         // completion) with enough races for `FuelSaveTracker` to act on, so non-final stints never
-        // misread a flag-relative margin as "fuel is tight" and the brief and tracker agree.
+        // misread a flag-relative margin as "fuel is tight" and the brief and tracker agree. The
+        // timeout only covers having no snapshot: one that exists soon gets its races.
         if let Some((new_stint, had_prev_order)) = self.pending_post_stop_stint {
             let has_speech_now = tick.speech_pending || events_have_speech(&events);
             let started_at = *self
@@ -1553,9 +1554,9 @@ impl StrategyController {
             let timed_out = waited_s >= PIT_EXIT_BRIEF_WAIT_S;
             let needs_final_stint_snap =
                 tick.orders.final_stint_fuel.is_some() && fresh_strategy.is_none();
-            let waiting_for_strategy = !timed_out
-                && fresh_strategy
-                    .is_none_or(|s| s.races_simulated < super::fuel_tracker::MIN_ROOT_RACES);
+            let waiting_for_strategy = fresh_strategy.map_or(!timed_out, |s| {
+                s.races_simulated < super::fuel_tracker::MIN_ROOT_RACES
+            });
             if !has_speech_now && !needs_final_stint_snap && !waiting_for_strategy {
                 let plain_stay = fresh_strategy
                     .and_then(|s| s.plans.iter().find(|p| matches!(p.r#move, Move::StayOut)));
@@ -9982,6 +9983,38 @@ mod tests {
             )),
             "the confirmed save must be spoken: {ev_conf:?}"
         );
+
+        // 11e. That next root arrives long after the pit exit. Its first few races must not decide
+        //      the brief: they can drop a save that is still good, or keep one that isn't.
+        for (early_p_dry, gain_s, brief) in [(1.0 / 64.0, 12.0, None), (0.0, 1.5, push.clone())] {
+            let mut ctrl_next = StrategyController::new(ProactiveThresholds::default());
+            let _ = ctrl_next.tick(&pit_in);
+            ctrl_next.clean_green_laps_completed = 20;
+            let _ = ctrl_next.tick(&non_final_exit(12.0, 1, 5.0));
+            let next_root = |races: usize, gain_s: f64, p_dry: f64| {
+                let mut t = non_final_exit(gain_s, 2, 5.0);
+                t.auto_fuel_saving = crate::config::AutoFuelSaving::Auto;
+                t.race.lap = 32;
+                t.race.session_time_s = 2950.0;
+                let snap = t.strategy.as_mut().unwrap();
+                snap.at_s = 2950.0;
+                snap.root_lap = 32;
+                snap.races_simulated = races;
+                snap.advisory_save.as_mut().unwrap().expected.p_dry = p_dry;
+                t
+            };
+            let ev_first = ctrl_next.tick(&next_root(64, 12.0, early_p_dry));
+            assert!(ev_first.is_empty(), "{ev_first:?}");
+            let ev_next = ctrl_next.tick(&next_root(512, gain_s, 0.0));
+            assert_eq!(brief_action(&ev_next), brief, "{ev_next:?}");
+            let saves = ev_next.iter().any(|e| {
+                matches!(
+                    e,
+                    ControllerEvent::Speak(s) if matches!(s.kind, StrategySpeechKind::FuelSave(_))
+                )
+            });
+            assert_eq!(saves, brief.is_none(), "{ev_next:?}");
+        }
 
         // 12. The pilot cancels the accepted plan in the pit lane, so the tracker won't speak a save
         //     in the new stint, whether or not it has ticked since: brief Push instead of waiting

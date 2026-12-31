@@ -1327,10 +1327,12 @@ impl FuelSaveTracker {
         // - Outside the band (e.g., rain shifting a stop earlier), require 2 distinct post-adoption
         //   roots before emitting `Aborted`. A root that closed the gap only as it refined doesn't
         //   count: the paired check above judged it earlier and banks from the next one.
+        // - A conditional box that leads (`BoxOpposite`/`Mirror`) is about a rival's stop, not
+        //   about whether saving still pays, so it doesn't count either.
         let has_live_save_in_plans = accepted_save.is_some();
         let post_adoption_not_saving = !self.awaiting_adopted_snapshot
             && !adoptable_advisory
-            && !top_is_save
+            && top.is_none_or(|p| matches!(p.r#move, Move::StayOut))
             && !(tick.orders.accept_save_plan && has_live_save_in_plans);
         if post_adoption_not_saving {
             let in_dual_gate_band = !use_paired_only
@@ -7079,6 +7081,56 @@ mod tests {
                 [(5, "start"), (9, "banked")],
                 "{races}"
             );
+        }
+    }
+
+    #[test]
+    fn a_conditional_box_that_leads_does_not_abort_a_save_bono_started() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+        let service = || super::super::PitServiceChoice::keep(super::super::FuelTarget::ToFlag);
+        let opposite = Move::BoxOpposite {
+            target_vehicle_id: 7,
+            service: service(),
+        };
+        let mirror = Move::Mirror {
+            target_vehicle_id: 7,
+            service: service(),
+        };
+        for (leader, aborts) in [(opposite, false), (mirror, false), (Move::StayOut, true)] {
+            let mut tracker = FuelSaveTracker::new();
+            let mut aborted = false;
+            for lap in 5..10 {
+                let mut snap = snap_advisory(f64::from(lap) * 100.0, 1, 4.0, 12.0, 2, 0.0, 0.0);
+                snap.plans[0].expected.stops_mean = 2.0;
+                let save = snap.advisory_save.as_mut().unwrap();
+                save.r#move = Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace,
+                    plan: StintFuelPlan::single_stint(1, 4.0),
+                };
+                save.expected.stops_mean = 1.0;
+                if lap > 5 {
+                    // Adopted, so the save is an ordinary plan; `leader` ranks above it from lap 7.
+                    let save = snap.advisory_save.take().unwrap();
+                    snap.plans.insert(0, save);
+                    if lap > 6 {
+                        let mut first = plan_summary(leader.clone(), 0.0, 12.0, 1, None);
+                        first.expected.stops_mean = 2.0;
+                        snap.plans.insert(0, first);
+                    }
+                }
+                let t = make_tick(lap, 0, AutoFuelSaving::Auto, Some(&snap), &orders, &profile);
+                let ev = tracker.tick(&t);
+                if lap == 5 {
+                    assert!(
+                        ev.iter()
+                            .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
+                        "{ev:?}"
+                    );
+                }
+                aborted |= ev.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. }));
+            }
+            assert_eq!(aborted, aborts, "{leader:?}");
         }
     }
 
