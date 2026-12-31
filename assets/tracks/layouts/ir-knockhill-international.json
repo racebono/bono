@@ -1,0 +1,64 @@
+{
+  "name": "Knockhill Racing Circuit - International",
+  "country": "Scotland",
+  "length": 2014,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Right Into Duffus Dip",
+      "start": 0.157398,
+      "end": 0.186197,
+      "marker": 0.171797
+    },
+    {
+      "number": 2,
+      "name": "Left Out of Duffus Dip",
+      "start": 0.201092,
+      "end": 0.233366,
+      "marker": 0.217229
+    },
+    {
+      "number": 3,
+      "name": "McIntyre",
+      "start": 0.256703,
+      "end": 0.305362,
+      "marker": 0.281033
+    },
+    {
+      "number": 4,
+      "name": "Butchers",
+      "start": 0.32423,
+      "end": 0.36147,
+      "marker": 0.34285
+    },
+    {
+      "number": 5,
+      "name": "The Chicane",
+      "start": 0.374379,
+      "end": 0.428004,
+      "marker": 0.401192
+    },
+    {
+      "number": 6,
+      "name": "Clark",
+      "start": 0.521351,
+      "end": 0.586395,
+      "marker": 0.553873
+    },
+    {
+      "number": 7,
+      "name": "Railway Bend",
+      "start": 0.590864,
+      "end": 0.71996,
+      "marker": 0.655412
+    },
+    {
+      "number": 8,
+      "name": "Taylor's Hairpin",
+      "start": 0.826713,
+      "end": 0.876365,
+      "marker": 0.851539
+    }
+  ]
+}

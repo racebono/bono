@@ -1,0 +1,198 @@
+{
+  "name": "Circuit Paul Ricard - Solution 3C",
+  "length": 3841.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1237,
+      "marker": 0.1328,
+      "end": 0.1406,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1432,
+      "marker": 0.1471,
+      "end": 0.151,
+      "direction": 0,
+      "scale": 1,
+      "name": "Pinede"
+    },
+    {
+      "number": 3,
+      "start": 0.1523,
+      "marker": 0.1666,
+      "end": 0.1744,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.1796,
+      "marker": 0.1927,
+      "end": 0.1992,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2083,
+      "marker": 0.2226,
+      "end": 0.2291,
+      "direction": 1,
+      "scale": 3,
+      "name": "\"S\" de la Verrerie"
+    },
+    {
+      "number": 6,
+      "start": 0.2369,
+      "marker": 0.2421,
+      "end": 0.246,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.2473,
+      "marker": 0.2538,
+      "end": 0.2603,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.2642,
+      "marker": 0.2681,
+      "end": 0.2747,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.276,
+      "marker": 0.2799,
+      "end": 0.2812,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.2825,
+      "marker": 0.2838,
+      "end": 0.2916,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.3293,
+      "marker": 0.3371,
+      "end": 0.3436,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 12,
+      "start": 0.4035,
+      "marker": 0.4087,
+      "end": 0.4139,
+      "direction": 1,
+      "scale": 2,
+      "name": "Chicane Nord"
+    },
+    {
+      "number": 13,
+      "start": 0.4165,
+      "marker": 0.4296,
+      "end": 0.4387,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.44,
+      "marker": 0.4439,
+      "end": 0.4478,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 15,
+      "start": 0.6665,
+      "marker": 0.6717,
+      "end": 0.6782,
+      "direction": 1,
+      "scale": 2,
+      "name": "Courbe de Signes"
+    },
+    {
+      "number": 16,
+      "start": 0.6873,
+      "marker": 0.7016,
+      "end": 0.7081,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 17,
+      "start": 0.7211,
+      "marker": 0.7302,
+      "end": 0.7537,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 18,
+      "start": 0.7563,
+      "marker": 0.7732,
+      "end": 0.7862,
+      "direction": 0,
+      "scale": 2,
+      "name": "Virage de Bendor"
+    },
+    {
+      "number": 19,
+      "start": 0.7914,
+      "marker": 0.8031,
+      "end": 0.8734,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 20,
+      "start": 0.8773,
+      "marker": 0.8878,
+      "end": 0.9047,
+      "direction": 0,
+      "scale": 3,
+      "name": "Virage du Lac"
+    },
+    {
+      "number": 21,
+      "start": 0.9346,
+      "marker": 0.9411,
+      "end": 0.9489,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 22,
+      "start": 0.9528,
+      "marker": 0.9593,
+      "end": 0.9633,
+      "direction": 1,
+      "scale": 2,
+      "name": "Stand"
+    },
+    {
+      "number": 23,
+      "start": 0.9646,
+      "marker": 0.9685,
+      "end": 0.9737,
+      "direction": 0,
+      "scale": 2
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "name": "Oran Park Raceway - Grand Prix",
+  "country": "Australia",
+  "length": 2601,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "The Sweeper",
+      "start": 0.157632,
+      "end": 0.184544,
+      "marker": 0.171088
+    },
+    {
+      "number": 2,
+      "name": "Coca Cola Kurve",
+      "start": 0.211457,
+      "end": 0.257593,
+      "marker": 0.234525
+    },
+    {
+      "number": 3,
+      "name": "Shell Corner",
+      "start": 0.334487,
+      "end": 0.376009,
+      "marker": 0.355248
+    },
+    {
+      "number": 4,
+      "name": "Champion Curve",
+      "start": 0.418301,
+      "end": 0.472895,
+      "marker": 0.445598
+    },
+    {
+      "number": 5,
+      "name": "Yokohama Bridge",
+      "start": 0.491349,
+      "end": 0.55248,
+      "marker": 0.521915
+    },
+    {
+      "number": 6,
+      "name": "Foster's Dip",
+      "start": 0.590927,
+      "end": 0.652057,
+      "marker": 0.621492
+    },
+    {
+      "number": 7,
+      "name": "Momo",
+      "start": 0.675125,
+      "end": 0.72895,
+      "marker": 0.702038
+    },
+    {
+      "number": 8,
+      "name": "O'Brien Aluminium Dogleg",
+      "start": 0.759323,
+      "end": 0.824683,
+      "marker": 0.792003
+    },
+    {
+      "number": 9,
+      "name": "Recaro",
+      "start": 0.86313,
+      "end": 0.924644,
+      "marker": 0.893887
+    }
+  ]
+}

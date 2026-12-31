@@ -1,0 +1,114 @@
+{
+  "name": "Oulton Park Circuit - Fosters w/Hislop",
+  "length": 2658.2,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0771,
+      "marker": 0.1091,
+      "end": 0.1241,
+      "direction": 1,
+      "scale": 2,
+      "name": "Old Hall Corner"
+    },
+    {
+      "number": 2,
+      "start": 0.2181,
+      "marker": 0.2219,
+      "end": 0.2388,
+      "direction": 1,
+      "scale": 4,
+      "name": "Denton's"
+    },
+    {
+      "number": 3,
+      "start": 0.2595,
+      "marker": 0.2877,
+      "end": 0.299,
+      "direction": 0,
+      "scale": 3,
+      "name": "Foster's"
+    },
+    {
+      "number": 4,
+      "start": 0.3272,
+      "marker": 0.3404,
+      "end": 0.3479,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.3535,
+      "marker": 0.3629,
+      "end": 0.3686,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.4062,
+      "marker": 0.425,
+      "end": 0.4419,
+      "direction": 1,
+      "scale": 3,
+      "name": "Hislop's"
+    },
+    {
+      "number": 7,
+      "start": 0.5115,
+      "marker": 0.5172,
+      "end": 0.5303,
+      "direction": 0,
+      "scale": 4,
+      "name": "Clay Hill"
+    },
+    {
+      "number": 8,
+      "start": 0.5924,
+      "marker": 0.6018,
+      "end": 0.6131,
+      "direction": 0,
+      "scale": 4,
+      "name": "Water Tower"
+    },
+    {
+      "number": 9,
+      "start": 0.6507,
+      "marker": 0.662,
+      "end": 0.6714,
+      "direction": 1,
+      "scale": 3,
+      "name": "Druids Corner"
+    },
+    {
+      "number": 10,
+      "start": 0.6808,
+      "marker": 0.6883,
+      "end": 0.7109,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.8594,
+      "marker": 0.8763,
+      "end": 0.9008,
+      "direction": 1,
+      "scale": 2,
+      "name": "Lodge Corner"
+    },
+    {
+      "number": 12,
+      "start": 0.9403,
+      "marker": 0.9534,
+      "end": 0.9685,
+      "direction": 0,
+      "scale": 5,
+      "name": "Deer Leap"
+    }
+  ],
+  "pitentry": 0.9436,
+  "pitexit": 0.1504
+}

@@ -1,0 +1,103 @@
+{
+  "name": "Hockenheimring - Modern - Grand Prix",
+  "length": 4574.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0437,
+      "end": 0.0765,
+      "marker": 0.0601,
+      "number": 1,
+      "name": "Nordkurve"
+    },
+    {
+      "start": 0.164,
+      "end": 0.188,
+      "marker": 0.176,
+      "number": 2
+    },
+    {
+      "start": 0.1882,
+      "end": 0.2033,
+      "marker": 0.1958,
+      "number": 3
+    },
+    {
+      "start": 0.2035,
+      "end": 0.2296,
+      "marker": 0.2165,
+      "number": 4
+    },
+    {
+      "start": 0.4373,
+      "end": 0.47,
+      "marker": 0.4536,
+      "number": 5,
+      "name": "The Hairpin"
+    },
+    {
+      "start": 0.5247,
+      "end": 0.5794,
+      "marker": 0.5521,
+      "number": 6
+    },
+    {
+      "start": 0.6012,
+      "end": 0.6231,
+      "marker": 0.6121,
+      "number": 7,
+      "name": "Mercedes-Arena"
+    },
+    {
+      "start": 0.6231,
+      "end": 0.6449,
+      "marker": 0.634,
+      "number": 8
+    },
+    {
+      "start": 0.6449,
+      "end": 0.6887,
+      "marker": 0.6668,
+      "number": 9
+    },
+    {
+      "start": 0.7324,
+      "end": 0.7805,
+      "marker": 0.7565,
+      "number": 10,
+      "name": "Mobil 1 Kurve"
+    },
+    {
+      "start": 0.8089,
+      "end": 0.8439,
+      "marker": 0.8264,
+      "number": 11,
+      "name": "Sachskurve"
+    },
+    {
+      "start": 0.8526,
+      "end": 0.8767,
+      "marker": 0.8647,
+      "number": 12
+    },
+    {
+      "start": 0.8767,
+      "end": 0.892,
+      "marker": 0.8843,
+      "number": 13
+    },
+    {
+      "start": 0.8942,
+      "end": 0.9204,
+      "marker": 0.9073,
+      "number": 14
+    },
+    {
+      "start": 0.9248,
+      "end": 0.962,
+      "marker": 0.9434,
+      "number": 15,
+      "name": "Südkurve"
+    }
+  ]
+}

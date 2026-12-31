@@ -1,0 +1,119 @@
+{
+  "name": "Circuito de Navarra - Speed Circuit",
+  "length": 3887.4,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0228,
+      "marker": 0.0316,
+      "end": 0.038,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 2,
+      "start": 0.0544,
+      "marker": 0.0645,
+      "end": 0.0708,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 3,
+      "start": 0.0784,
+      "marker": 0.0961,
+      "end": 0.1037,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 4,
+      "start": 0.1063,
+      "marker": 0.1177,
+      "end": 0.1404,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.3631,
+      "marker": 0.3669,
+      "end": 0.3719,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.4175,
+      "marker": 0.4226,
+      "end": 0.4263,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.4314,
+      "marker": 0.501,
+      "end": 0.5073,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.5238,
+      "marker": 0.5529,
+      "end": 0.568,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 9,
+      "start": 0.6161,
+      "marker": 0.6642,
+      "end": 0.6768,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.6984,
+      "marker": 0.7262,
+      "end": 0.7376,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 11,
+      "start": 0.7553,
+      "marker": 0.7654,
+      "end": 0.7996,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.9261,
+      "marker": 0.9349,
+      "end": 0.9488,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.9514,
+      "marker": 0.9564,
+      "end": 0.9691,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.9754,
+      "marker": 0.9995,
+      "end": 0.0032,
+      "direction": 1,
+      "scale": 3
+    }
+  ]
+}

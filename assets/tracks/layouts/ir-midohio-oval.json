@@ -1,0 +1,32 @@
+{
+  "name": "Mid-Ohio Sports Car Course - Oval",
+  "country": "USA",
+  "length": 763,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099607,
+      "end": 0.249017,
+      "marker": 0.174312
+    },
+    {
+      "number": 2,
+      "start": 0.250328,
+      "end": 0.398427,
+      "marker": 0.324377
+    },
+    {
+      "number": 3,
+      "start": 0.597641,
+      "end": 0.747051,
+      "marker": 0.672346
+    },
+    {
+      "number": 4,
+      "start": 0.748362,
+      "end": 0.896461,
+      "marker": 0.822412
+    }
+  ]
+}

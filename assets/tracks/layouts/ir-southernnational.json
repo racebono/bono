@@ -1,0 +1,32 @@
+{
+  "name": "Southern National Motorsports Park",
+  "country": "USA",
+  "length": 572,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.09965,
+      "end": 0.248252,
+      "marker": 0.173951
+    },
+    {
+      "number": 2,
+      "start": 0.25,
+      "end": 0.398601,
+      "marker": 0.324301
+    },
+    {
+      "number": 3,
+      "start": 0.597902,
+      "end": 0.746503,
+      "marker": 0.672203
+    },
+    {
+      "number": 4,
+      "start": 0.748252,
+      "end": 0.896853,
+      "marker": 0.822552
+    }
+  ]
+}

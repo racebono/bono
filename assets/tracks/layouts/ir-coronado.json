@@ -1,0 +1,120 @@
+{
+  "name": "Qualcomm Circuit (Naval Base Coronado)",
+  "country": "USA",
+  "length": 5410,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.030499,
+      "end": 0.067468,
+      "marker": 0.048983
+    },
+    {
+      "number": 2,
+      "start": 0.119593,
+      "end": 0.143068,
+      "marker": 0.131331
+    },
+    {
+      "number": 3,
+      "start": 0.182255,
+      "end": 0.202588,
+      "marker": 0.192421
+    },
+    {
+      "number": 4,
+      "start": 0.213678,
+      "end": 0.244362,
+      "marker": 0.22902
+    },
+    {
+      "number": 5,
+      "name": "Carrier Corner",
+      "start": 0.318299,
+      "end": 0.357486,
+      "marker": 0.337893
+    },
+    {
+      "number": 6,
+      "start": 0.473198,
+      "end": 0.490758,
+      "marker": 0.481978
+    },
+    {
+      "number": 7,
+      "start": 0.491682,
+      "end": 0.515157,
+      "marker": 0.50342
+    },
+    {
+      "number": 8,
+      "name": "Coronado Chicane",
+      "start": 0.562662,
+      "end": 0.591497,
+      "marker": 0.577079
+    },
+    {
+      "number": 9,
+      "name": "Coronado Chicane",
+      "start": 0.59353,
+      "end": 0.616821,
+      "marker": 0.605176
+    },
+    {
+      "number": 10,
+      "start": 0.626433,
+      "end": 0.637523,
+      "marker": 0.631978
+    },
+    {
+      "number": 11,
+      "start": 0.638632,
+      "end": 0.654159,
+      "marker": 0.646396
+    },
+    {
+      "number": 12,
+      "start": 0.687985,
+      "end": 0.712384,
+      "marker": 0.700185
+    },
+    {
+      "number": 13,
+      "start": 0.716266,
+      "end": 0.739926,
+      "marker": 0.728096
+    },
+    {
+      "number": 14,
+      "start": 0.781331,
+      "end": 0.809982,
+      "marker": 0.795656
+    },
+    {
+      "number": 15,
+      "start": 0.820333,
+      "end": 0.836599,
+      "marker": 0.828466
+    },
+    {
+      "number": 16,
+      "start": 0.837893,
+      "end": 0.854344,
+      "marker": 0.846118
+    },
+    {
+      "number": 17,
+      "name": "The Second Chicane",
+      "start": 0.893346,
+      "end": 0.934566,
+      "marker": 0.913956
+    },
+    {
+      "number": 18,
+      "start": 0.953604,
+      "end": 0.981331,
+      "marker": 0.967468
+    }
+  ]
+}

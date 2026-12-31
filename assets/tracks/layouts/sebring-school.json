@@ -1,0 +1,107 @@
+{
+  "name": "Sebring International Raceway (School)",
+  "country": "US",
+  "length": 3219,
+  "pitentry": 0.9531,
+  "pitexit": 0.1245,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.139,
+      "marker": 0.1566,
+      "end": 0.1967
+    },
+    {
+      "number": 2,
+      "name": "School Link",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.2625,
+      "marker": 0.2689,
+      "end": 0.2753
+    },
+    {
+      "number": 3,
+      "name": "School Link",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.2945,
+      "marker": 0.3009,
+      "end": 0.3074
+    },
+    {
+      "number": 4,
+      "name": "Bishop Bend",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.3106,
+      "marker": 0.317,
+      "end": 0.3266
+    },
+    {
+      "name": "Gendebien Bend",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.3603,
+      "marker": 0.3667,
+      "end": 0.3731
+    },
+    {
+      "number": 5,
+      "name": "Le Mans Corner",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.4132,
+      "marker": 0.4356,
+      "end": 0.4452
+    },
+    {
+      "name": "Ulmann Entry",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.4549,
+      "marker": 0.4629,
+      "end": 0.4693
+    },
+    {
+      "number": 6,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.4933,
+      "marker": 0.5046,
+      "end": 0.5222
+    },
+    {
+      "name": "Ulmann Kink",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.8028,
+      "marker": 0.8092,
+      "end": 0.8204
+    },
+    {
+      "number": 7,
+      "name": "Sunset Bend",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.8397,
+      "marker": 0.8958,
+      "end": 0.9166
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9166,
+      "end": 0.139
+    },
+    {
+      "name": "Ulmann Straight",
+      "start": 0.5222,
+      "end": 0.8397
+    }
+  ]
+}

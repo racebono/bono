@@ -1,0 +1,116 @@
+{
+  "name": "Bahrain International Circuit (Outer)",
+  "country": "BH",
+  "length": 3543,
+  "pitentry": 0.9446,
+  "pitexit": 0.1616,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Michael Schumacher",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.1962,
+      "marker": 0.2103,
+      "end": 0.2237
+    },
+    {
+      "number": 2,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.2237,
+      "marker": 0.2371,
+      "end": 0.2547
+    },
+    {
+      "number": 3,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.2547,
+      "marker": 0.2724,
+      "end": 0.2859
+    },
+    {
+      "number": 4,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.4149,
+      "marker": 0.4347,
+      "end": 0.453
+    },
+    {
+      "number": 5,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.453,
+      "marker": 0.4714,
+      "end": 0.5038
+    },
+    {
+      "number": 6,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.5038,
+      "marker": 0.5363,
+      "end": 0.556
+    },
+    {
+      "number": 7,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.556,
+      "marker": 0.5758,
+      "end": 0.5835
+    },
+    {
+      "number": 8,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.5835,
+      "marker": 0.5913,
+      "end": 0.6111
+    },
+    {
+      "number": 9,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.6294,
+      "marker": 0.6492,
+      "end": 0.6689
+    },
+    {
+      "number": 10,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.8439,
+      "marker": 0.8637,
+      "end": 0.8764
+    },
+    {
+      "number": 11,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.8764,
+      "marker": 0.8891,
+      "end": 0.9043
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9043,
+      "end": 0.1962
+    },
+    {
+      "name": "Inner Straight",
+      "start": 0.2859,
+      "end": 0.4149
+    },
+    {
+      "name": "Back Straight",
+      "start": 0.6689,
+      "end": 0.8439
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "name": "Motorsport Arena Oschersleben - Motorsport Arena Oschersleben - Grand Prix",
+  "length": 3696.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.1082,
+      "end": 0.1366,
+      "marker": 0.1224,
+      "number": 1
+    },
+    {
+      "start": 0.138,
+      "end": 0.2029,
+      "marker": 0.1704,
+      "number": 2,
+      "name": "Hotel"
+    },
+    {
+      "start": 0.2597,
+      "end": 0.2976,
+      "marker": 0.2786,
+      "number": 3,
+      "name": "Hasseröder"
+    },
+    {
+      "start": 0.3761,
+      "end": 0.4559,
+      "marker": 0.416,
+      "number": 4,
+      "name": "Triple"
+    },
+    {
+      "start": 0.4573,
+      "end": 0.5049,
+      "marker": 0.4811,
+      "number": 5
+    },
+    {
+      "start": 0.5233,
+      "end": 0.5655,
+      "marker": 0.5444,
+      "number": 6,
+      "name": "Schikane"
+    },
+    {
+      "start": 0.5682,
+      "end": 0.5979,
+      "marker": 0.5831,
+      "number": 7
+    },
+    {
+      "start": 0.727,
+      "end": 0.7876,
+      "marker": 0.7573,
+      "number": 8,
+      "name": "Shell-S"
+    },
+    {
+      "start": 0.8247,
+      "end": 0.8563,
+      "marker": 0.8405,
+      "number": 9
+    },
+    {
+      "start": 0.8777,
+      "end": 0.9121,
+      "marker": 0.8949,
+      "number": 10,
+      "name": "Sachsen-Anhalt-Kurve"
+    }
+  ]
+}

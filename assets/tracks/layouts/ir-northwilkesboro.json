@@ -1,0 +1,32 @@
+{
+  "name": "North Wilkesboro Speedway - Oval - 1987",
+  "country": "USA",
+  "length": 829,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100121,
+      "end": 0.249698,
+      "marker": 0.17491
+    },
+    {
+      "number": 2,
+      "start": 0.250905,
+      "end": 0.400483,
+      "marker": 0.325694
+    },
+    {
+      "number": 3,
+      "start": 0.600724,
+      "end": 0.750302,
+      "marker": 0.675513
+    },
+    {
+      "number": 4,
+      "start": 0.751508,
+      "end": 0.901086,
+      "marker": 0.826297
+    }
+  ]
+}

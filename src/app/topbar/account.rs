@@ -13,6 +13,11 @@ pub struct AccountTopbar {
 }
 
 impl AccountTopbar {
+    /// Whether a login or sign-out operation is in flight.
+    pub fn is_busy(&self) -> bool {
+        self.operation.is_some()
+    }
+
     /// Poll even while the menu is closed, so reopening it always shows the latest result.
     pub fn poll(&mut self, rt: &Handle) {
         if let Some(result) = self.operation.as_mut().and_then(|task| task.update(rt)) {
@@ -39,6 +44,15 @@ impl AccountTopbar {
 
     pub fn update(&mut self, ui: &mut egui::Ui, account: Option<&Account>) {
         ui.set_max_width(320.0);
+        self.body(ui, account);
+    }
+
+    /// Renders the `Settings → Account` tab using the full available modal width.
+    pub fn update_modal(&mut self, ui: &mut egui::Ui, account: Option<&Account>) {
+        self.body(ui, account);
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, account: Option<&Account>) {
         let Some(account) = account else {
             ui.label(t!("account.unavailable"));
             return;

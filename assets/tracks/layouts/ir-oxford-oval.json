@@ -1,0 +1,32 @@
+{
+  "name": "Oxford Plains Speedway",
+  "country": "USA",
+  "length": 563,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099467,
+      "end": 0.248668,
+      "marker": 0.174067
+    },
+    {
+      "number": 2,
+      "start": 0.250444,
+      "end": 0.397869,
+      "marker": 0.324156
+    },
+    {
+      "number": 3,
+      "start": 0.596803,
+      "end": 0.746004,
+      "marker": 0.671403
+    },
+    {
+      "number": 4,
+      "start": 0.74778,
+      "end": 0.895204,
+      "marker": 0.821492
+    }
+  ]
+}

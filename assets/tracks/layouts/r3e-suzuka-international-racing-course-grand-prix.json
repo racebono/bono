@@ -1,0 +1,74 @@
+{
+  "name": "Suzuka International Racing Course - Grand Prix",
+  "length": 5807.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0603,
+      "end": 0.0758,
+      "marker": 0.068,
+      "number": 1
+    },
+    {
+      "start": 0.0827,
+      "end": 0.1085,
+      "marker": 0.0956,
+      "number": 2
+    },
+    {
+      "start": 0.1343,
+      "end": 0.229,
+      "marker": 0.1817,
+      "number": 3,
+      "name": "The Esses"
+    },
+    {
+      "start": 0.3358,
+      "end": 0.3496,
+      "marker": 0.3427,
+      "number": 4,
+      "name": "Degner 1"
+    },
+    {
+      "start": 0.3651,
+      "end": 0.3789,
+      "marker": 0.372,
+      "number": 5,
+      "name": "Degner 2"
+    },
+    {
+      "start": 0.4443,
+      "end": 0.4615,
+      "marker": 0.4529,
+      "number": 6,
+      "name": "The Hairpin"
+    },
+    {
+      "start": 0.5941,
+      "end": 0.6165,
+      "marker": 0.6053,
+      "number": 7
+    },
+    {
+      "start": 0.6251,
+      "end": 0.6527,
+      "marker": 0.6389,
+      "number": 8,
+      "name": "Spoon Curve"
+    },
+    {
+      "start": 0.7921,
+      "end": 0.8318,
+      "marker": 0.8119,
+      "number": 9,
+      "name": "130R"
+    },
+    {
+      "start": 0.8731,
+      "end": 0.8937,
+      "marker": 0.8834,
+      "number": 10,
+      "name": "The Chicane"
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "name": "Kevin Harvick's Kern Raceway - Dirt Mini Oval",
+  "country": "USA",
+  "length": 221,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099548,
+      "end": 0.248869,
+      "marker": 0.174208
+    },
+    {
+      "number": 2,
+      "start": 0.253394,
+      "end": 0.39819,
+      "marker": 0.325792
+    },
+    {
+      "number": 3,
+      "start": 0.597285,
+      "end": 0.746606,
+      "marker": 0.671946
+    },
+    {
+      "number": 4,
+      "start": 0.751131,
+      "end": 0.895928,
+      "marker": 0.823529
+    }
+  ]
+}

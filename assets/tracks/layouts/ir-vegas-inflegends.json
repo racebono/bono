@@ -1,0 +1,32 @@
+{
+  "name": "Las Vegas Motor Speedway - Infield Legends Oval",
+  "country": "USA",
+  "length": 553,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099458,
+      "end": 0.24774,
+      "marker": 0.173599
+    },
+    {
+      "number": 2,
+      "start": 0.249548,
+      "end": 0.39783,
+      "marker": 0.323689
+    },
+    {
+      "number": 3,
+      "start": 0.596745,
+      "end": 0.745027,
+      "marker": 0.670886
+    },
+    {
+      "number": 4,
+      "start": 0.746835,
+      "end": 0.931284,
+      "marker": 0.83906
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "name": "[Legacy] Silverstone Circuit - 2008 - National",
+  "country": "England",
+  "length": 2609,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Copse",
+      "start": 0.114987,
+      "end": 0.216558,
+      "marker": 0.165772
+    },
+    {
+      "number": 2,
+      "start": 0.321579,
+      "end": 0.363358,
+      "marker": 0.342468
+    },
+    {
+      "number": 3,
+      "start": 0.363741,
+      "end": 0.469145,
+      "marker": 0.416443
+    },
+    {
+      "number": 4,
+      "start": 0.68417,
+      "end": 0.763511,
+      "marker": 0.723841
+    },
+    {
+      "number": 5,
+      "name": "Luffield",
+      "start": 0.763894,
+      "end": 0.858567,
+      "marker": 0.81123
+    },
+    {
+      "number": 6,
+      "name": "Woodcote",
+      "start": 0.893062,
+      "end": 0.954389,
+      "marker": 0.923726
+    }
+  ]
+}

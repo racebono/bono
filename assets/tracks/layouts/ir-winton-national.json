@@ -1,0 +1,82 @@
+{
+  "name": "Winton Motor Raceway - National Circuit",
+  "country": "Australia",
+  "length": 2946,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Motorsport News Esses",
+      "start": 0.074678,
+      "end": 0.135777,
+      "marker": 0.105227
+    },
+    {
+      "number": 2,
+      "name": "Honda Corner",
+      "start": 0.200272,
+      "end": 0.234216,
+      "marker": 0.217244
+    },
+    {
+      "number": 4,
+      "name": "Nissan Corner",
+      "start": 0.257977,
+      "end": 0.294976,
+      "marker": 0.276477
+    },
+    {
+      "number": 5,
+      "start": 0.339443,
+      "end": 0.429056,
+      "marker": 0.38425
+    },
+    {
+      "number": 6,
+      "name": "Roll Over Corner",
+      "start": 0.429396,
+      "end": 0.458927,
+      "marker": 0.444162
+    },
+    {
+      "number": 7,
+      "name": "Penrite Corner",
+      "start": 0.472505,
+      "end": 0.509165,
+      "marker": 0.490835
+    },
+    {
+      "number": 8,
+      "start": 0.515954,
+      "end": 0.559403,
+      "marker": 0.537678
+    },
+    {
+      "number": 9,
+      "name": "Kitome Corner",
+      "start": 0.563476,
+      "end": 0.603191,
+      "marker": 0.583333
+    },
+    {
+      "number": 10,
+      "name": "Northern BM Corner",
+      "start": 0.693143,
+      "end": 0.726748,
+      "marker": 0.709946
+    },
+    {
+      "number": 11,
+      "name": "Advanced Petroleum Corner",
+      "start": 0.840462,
+      "end": 0.870672,
+      "marker": 0.855567
+    },
+    {
+      "number": 12,
+      "start": 0.88391,
+      "end": 0.916497,
+      "marker": 0.900204
+    }
+  ]
+}

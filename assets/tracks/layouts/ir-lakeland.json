@@ -1,0 +1,32 @@
+{
+  "name": "USA International Speedway - Asphalt",
+  "country": "USA",
+  "length": 977,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100307,
+      "end": 0.250768,
+      "marker": 0.175537
+    },
+    {
+      "number": 2,
+      "start": 0.251791,
+      "end": 0.401228,
+      "marker": 0.32651
+    },
+    {
+      "number": 3,
+      "start": 0.601842,
+      "end": 0.752303,
+      "marker": 0.677073
+    },
+    {
+      "number": 4,
+      "start": 0.753327,
+      "end": 0.902764,
+      "marker": 0.828045
+    }
+  ]
+}

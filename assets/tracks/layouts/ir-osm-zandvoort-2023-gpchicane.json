@@ -1,0 +1,129 @@
+{
+  "name": "Circuit Zandvoort - Grand Prix w/chicane",
+  "length": 4217.4,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0588,
+      "marker": 0.0752,
+      "end": 0.094,
+      "direction": 1,
+      "scale": 2,
+      "name": "Tarzanbocht"
+    },
+    {
+      "number": 2,
+      "start": 0.1152,
+      "marker": 0.127,
+      "end": 0.1375,
+      "direction": 0,
+      "scale": 5,
+      "name": "Gerlachbocht"
+    },
+    {
+      "number": 3,
+      "start": 0.1446,
+      "marker": 0.1505,
+      "end": 0.1622,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.1728,
+      "marker": 0.1799,
+      "end": 0.2034,
+      "direction": 0,
+      "scale": 2,
+      "name": "Hugenholtzbocht"
+    },
+    {
+      "number": 5,
+      "start": 0.2269,
+      "marker": 0.2304,
+      "end": 0.2539,
+      "direction": 1,
+      "scale": 5,
+      "name": "Hunserug"
+    },
+    {
+      "number": 6,
+      "start": 0.268,
+      "marker": 0.2798,
+      "end": 0.301,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 7,
+      "start": 0.3127,
+      "marker": 0.3245,
+      "end": 0.3362,
+      "direction": 1,
+      "scale": 5,
+      "name": "Slotemakerbocht"
+    },
+    {
+      "number": 8,
+      "start": 0.3597,
+      "marker": 0.4044,
+      "end": 0.4138,
+      "direction": 1,
+      "scale": 4,
+      "name": "Scheivlak"
+    },
+    {
+      "number": 9,
+      "start": 0.4585,
+      "marker": 0.5184,
+      "end": 0.5396,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.5478,
+      "marker": 0.5796,
+      "end": 0.596,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.7101,
+      "marker": 0.7159,
+      "end": 0.7206,
+      "direction": 1,
+      "scale": 1,
+      "name": "Hans Ernst chicane"
+    },
+    {
+      "number": 12,
+      "start": 0.7218,
+      "marker": 0.7406,
+      "end": 0.7477,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 13,
+      "start": 0.8018,
+      "marker": 0.8182,
+      "end": 0.8276,
+      "direction": 1,
+      "scale": 3,
+      "name": "Arie Luyendykbocht"
+    },
+    {
+      "number": 14,
+      "start": 0.8417,
+      "marker": 0.8735,
+      "end": 0.904,
+      "direction": 1,
+      "scale": 4
+    }
+  ],
+  "pitentry": 0.9307,
+  "pitexit": 0.1163
+}

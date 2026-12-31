@@ -1,0 +1,111 @@
+{
+  "name": "Hockenheimring Baden-Württemberg - Grand Prix",
+  "country": "Germany",
+  "length": 4530,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Nord Kurve",
+      "start": 0.043175,
+      "end": 0.077699,
+      "marker": 0.060437
+    },
+    {
+      "number": 2,
+      "start": 0.172622,
+      "end": 0.19195,
+      "marker": 0.182286
+    },
+    {
+      "number": 3,
+      "start": 0.193344,
+      "end": 0.203535,
+      "marker": 0.19844
+    },
+    {
+      "number": 4,
+      "start": 0.203882,
+      "end": 0.232085,
+      "marker": 0.217983
+    },
+    {
+      "number": 5,
+      "name": "Parabolica",
+      "start": 0.233501,
+      "end": 0.398252,
+      "marker": 0.315876
+    },
+    {
+      "number": 6,
+      "name": "Spitzkehre Hairpin",
+      "start": 0.449227,
+      "end": 0.477943,
+      "marker": 0.463585
+    },
+    {
+      "number": 7,
+      "start": 0.539649,
+      "end": 0.581309,
+      "marker": 0.560479
+    },
+    {
+      "number": 8,
+      "name": "Mercedes",
+      "start": 0.610717,
+      "end": 0.629095,
+      "marker": 0.619906
+    },
+    {
+      "number": 9,
+      "start": 0.629168,
+      "end": 0.641815,
+      "marker": 0.635492
+    },
+    {
+      "number": 10,
+      "start": 0.642685,
+      "end": 0.680415,
+      "marker": 0.66155
+    },
+    {
+      "number": 11,
+      "name": "Mobil 1",
+      "start": 0.738151,
+      "end": 0.781692,
+      "marker": 0.759921
+    },
+    {
+      "number": 12,
+      "name": "Sachs",
+      "start": 0.813417,
+      "end": 0.850735,
+      "marker": 0.832076
+    },
+    {
+      "number": 13,
+      "start": 0.856327,
+      "end": 0.87474,
+      "marker": 0.865534
+    },
+    {
+      "number": 14,
+      "start": 0.875714,
+      "end": 0.889961,
+      "marker": 0.882838
+    },
+    {
+      "number": 15,
+      "start": 0.894683,
+      "end": 0.921174,
+      "marker": 0.907929
+    },
+    {
+      "number": 16,
+      "name": "Südkurve",
+      "start": 0.922432,
+      "end": 0.961101,
+      "marker": 0.941766
+    }
+  ]
+}

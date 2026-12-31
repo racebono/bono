@@ -1,0 +1,32 @@
+{
+  "name": "Richmond Raceway - Richmond - 2007",
+  "country": "USA",
+  "length": 1160,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.20431,
+      "end": 0.312069,
+      "marker": 0.25819
+    },
+    {
+      "number": 2,
+      "start": 0.312931,
+      "end": 0.437069,
+      "marker": 0.375
+    },
+    {
+      "number": 3,
+      "start": 0.668966,
+      "end": 0.784483,
+      "marker": 0.726724
+    },
+    {
+      "number": 4,
+      "start": 0.785345,
+      "end": 0.908621,
+      "marker": 0.846983
+    }
+  ]
+}

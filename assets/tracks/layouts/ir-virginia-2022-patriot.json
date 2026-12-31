@@ -1,0 +1,64 @@
+{
+  "name": "Virginia International Raceway - Patriot Course",
+  "country": "USA",
+  "length": 1536,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 2,
+      "start": 0.044621,
+      "end": 0.086055,
+      "marker": 0.065338
+    },
+    {
+      "number": 3,
+      "start": 0.108366,
+      "end": 0.152987,
+      "marker": 0.130676
+    },
+    {
+      "number": 4,
+      "start": 0.209082,
+      "end": 0.276014,
+      "marker": 0.242548
+    },
+    {
+      "number": 5,
+      "name": "The Bitch",
+      "start": 0.277289,
+      "end": 0.342309,
+      "marker": 0.309799
+    },
+    {
+      "number": 6,
+      "start": 0.430914,
+      "end": 0.475535,
+      "marker": 0.453224
+    },
+    {
+      "number": 7,
+      "name": "Spiral",
+      "start": 0.530993,
+      "end": 0.708203,
+      "marker": 0.619598
+    },
+    {
+      "number": 11,
+      "start": 0.824855,
+      "end": 0.869477,
+      "marker": 0.847166
+    },
+    {
+      "number": 12,
+      "start": 0.88605,
+      "end": 0.924297,
+      "marker": 0.905174
+    },
+    {
+      "number": 1,
+      "start": 0.937046,
+      "end": 0.980392,
+      "marker": 0.958719
+    }
+  ]
+}

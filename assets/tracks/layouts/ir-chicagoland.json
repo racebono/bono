@@ -1,0 +1,39 @@
+{
+  "name": "Chicagoland Speedway",
+  "country": "USA",
+  "length": 2460,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1,
+      "end": 0.25,
+      "marker": 0.175
+    },
+    {
+      "number": 2,
+      "start": 0.250407,
+      "end": 0.4,
+      "marker": 0.325203
+    },
+    {
+      "number": 3,
+      "start": 0.6,
+      "end": 0.75,
+      "marker": 0.675
+    },
+    {
+      "number": 4,
+      "start": 0.750407,
+      "end": 0.9,
+      "marker": 0.825203
+    },
+    {
+      "number": 5,
+      "name": "Tri-Oval",
+      "start": 0.930488,
+      "end": 0.996748,
+      "marker": 0.963618
+    }
+  ]
+}

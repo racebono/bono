@@ -1,0 +1,39 @@
+{
+  "name": "Tsukuba Circuit - 1000 Outer",
+  "length": 675.3,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1059,
+      "marker": 0.2043,
+      "end": 0.2648,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.2723,
+      "marker": 0.2875,
+      "end": 0.3177,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.4539,
+      "marker": 0.4842,
+      "end": 0.5523,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.5598,
+      "marker": 0.7262,
+      "end": 0.7868,
+      "direction": 1,
+      "scale": 1
+    }
+  ]
+}

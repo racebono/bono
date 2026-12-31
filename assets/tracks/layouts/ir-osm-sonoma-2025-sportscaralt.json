@@ -1,0 +1,154 @@
+{
+  "name": "Sonoma Raceway - Sportscar Alt",
+  "length": 4008.2,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9946,
+      "marker": 0.0008,
+      "end": 0.0108,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.0599,
+      "marker": 0.0711,
+      "end": 0.0774,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 3,
+      "start": 0.0998,
+      "marker": 0.1061,
+      "end": 0.1335,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.1373,
+      "marker": 0.146,
+      "end": 0.1735,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2071,
+      "marker": 0.2209,
+      "end": 0.2296,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.2359,
+      "marker": 0.2433,
+      "end": 0.2558,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.2845,
+      "marker": 0.2945,
+      "end": 0.3045,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.3257,
+      "marker": 0.3344,
+      "end": 0.3656,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 9,
+      "start": 0.3993,
+      "marker": 0.4393,
+      "end": 0.4754,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.5765,
+      "marker": 0.5828,
+      "end": 0.5965,
+      "direction": 1,
+      "scale": 1,
+      "name": "PWC lower hairpin"
+    },
+    {
+      "number": 11,
+      "start": 0.619,
+      "marker": 0.6264,
+      "end": 0.6327,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 12,
+      "start": 0.6352,
+      "marker": 0.6389,
+      "end": 0.6526,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 13,
+      "start": 0.6564,
+      "marker": 0.6639,
+      "end": 0.6813,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 14,
+      "start": 0.6851,
+      "marker": 0.6901,
+      "end": 0.7038,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 15,
+      "start": 0.7712,
+      "marker": 0.7774,
+      "end": 0.7812,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 16,
+      "start": 0.7824,
+      "marker": 0.7874,
+      "end": 0.8074,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 17,
+      "start": 0.8149,
+      "marker": 0.8211,
+      "end": 0.8523,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 18,
+      "start": 0.9222,
+      "marker": 0.9347,
+      "end": 0.9521,
+      "direction": 1,
+      "scale": 1
+    }
+  ],
+  "pitentry": 0.8889,
+  "pitexit": 0.1124
+}

@@ -1,0 +1,155 @@
+{
+  "name": "Circuit Paul Ricard - Grand Prix - No Chicane",
+  "length": 5699.9,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1079,
+      "marker": 0.122,
+      "end": 0.1299,
+      "direction": 0,
+      "scale": 2,
+      "name": "S de la Verrerie"
+    },
+    {
+      "number": 2,
+      "start": 0.1325,
+      "marker": 0.1448,
+      "end": 0.1536,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.2229,
+      "marker": 0.2291,
+      "end": 0.2343,
+      "direction": 1,
+      "scale": 2,
+      "name": "Virage de l'hotel"
+    },
+    {
+      "number": 4,
+      "start": 0.2361,
+      "marker": 0.2413,
+      "end": 0.2545,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2607,
+      "marker": 0.2659,
+      "end": 0.2703,
+      "direction": 1,
+      "scale": 1,
+      "name": "Virage du camp"
+    },
+    {
+      "number": 6,
+      "start": 0.28,
+      "marker": 0.2843,
+      "end": 0.3186,
+      "direction": 1,
+      "scale": 2,
+      "name": "Virage de la Sainte-Baume"
+    },
+    {
+      "number": 7,
+      "start": 0.3256,
+      "marker": 0.3309,
+      "end": 0.3379,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.4959,
+      "marker": 0.4994,
+      "end": 0.5029,
+      "direction": 1,
+      "scale": 2,
+      "name": "Chicane Nord"
+    },
+    {
+      "number": 9,
+      "start": 0.5046,
+      "marker": 0.5134,
+      "end": 0.5196,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.5204,
+      "marker": 0.5231,
+      "end": 0.5257,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.6731,
+      "marker": 0.6766,
+      "end": 0.6802,
+      "direction": 1,
+      "scale": 2,
+      "name": "Courbe de Signes"
+    },
+    {
+      "number": 12,
+      "start": 0.6872,
+      "marker": 0.696,
+      "end": 0.7012,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 13,
+      "start": 0.7372,
+      "marker": 0.7855,
+      "end": 0.7969,
+      "direction": 1,
+      "scale": 2,
+      "name": "Double droite du Beausset"
+    },
+    {
+      "number": 14,
+      "start": 0.8171,
+      "marker": 0.825,
+      "end": 0.8381,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 15,
+      "start": 0.8627,
+      "marker": 0.8838,
+      "end": 0.8952,
+      "direction": 1,
+      "scale": 5,
+      "name": "Courbe du Garlaban"
+    },
+    {
+      "number": 16,
+      "start": 0.8978,
+      "marker": 0.925,
+      "end": 0.9294,
+      "direction": 0,
+      "scale": 2,
+      "name": "Virage du Lac"
+    },
+    {
+      "number": 17,
+      "start": 0.9373,
+      "marker": 0.9426,
+      "end": 0.9487,
+      "direction": 1,
+      "scale": 1,
+      "name": "Virage du Pont"
+    }
+  ],
+  "pitentry": 0.9157,
+  "pitexit": 0.086
+}

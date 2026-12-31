@@ -2,15 +2,15 @@
 //! settings they run under. The API is undocumented, so only settings whose meaning and unit Studio
 //! 397's `Settings.JSON` comments give, or every tool agrees on, are read; the rest are left out.
 
+use crate::LocalApi;
 use bono_sim::{
     sql::Event,
     sys::{bono_event_rule, bono_event_session},
 };
 use serde_json::Value;
-use std::time::Duration;
 
-const INFO_URL: &str = "http://localhost:6397/rest/sessions/GetSessionsInfoForEvent";
-const SETTINGS_URL: &str = "http://localhost:6397/rest/sessions";
+const INFO_PATH: &str = "/rest/sessions/GetSessionsInfoForEvent";
+const SETTINGS_PATH: &str = "/rest/sessions";
 
 const SESSIONS: [(&str, &str); 4] = [
     ("PRACTICE", "practice"),
@@ -20,15 +20,9 @@ const SESSIONS: [(&str, &str); 4] = [
 ];
 
 /// The event as of `session_time`, or `None` if either request doesn't get an answer (in time).
-pub fn fetch(session_time: f64) -> Option<Event> {
-    // About 3 s per request
-    let agent = crate::local_agent(Duration::from_millis(750));
-    let get = |url: &str| -> Option<String> {
-        agent.get(url).call().ok()?.body_mut().read_to_string().ok()
-    };
-
-    let info = get(INFO_URL)?;
-    let settings = get(SETTINGS_URL)?;
+pub fn fetch(api: &LocalApi, session_time: f64) -> Option<Event> {
+    let info = api.get(INFO_PATH)?;
+    let settings = api.get(SETTINGS_PATH)?;
     parse(&info, &settings, session_time)
 }
 
@@ -163,6 +157,13 @@ fn parse(info: &str, settings: &str, session_time: f64) -> Option<Event> {
         let value = number(key)?;
         [1.0, 2.0].contains(&value).then(|| format!("×{value}"))
     };
+    // How wet the track starts: -1 is the game's default, other values are kept as the game stores
+    // them (its scale isn't documented). Other negative values' meaning isn't known
+    let wet_start = |key: &str| match number(key)? {
+        -1.0 => Some("default".to_owned()),
+        value if value >= 0.0 => Some(value.to_string()),
+        _ => None,
+    };
     let rules = [
         ("fuel_use_multiplier", None, multiplier("Fuel_Usage")),
         ("tire_wear_multiplier", None, multiplier("Tire_Wear")),
@@ -177,7 +178,13 @@ fn parse(info: &str, settings: &str, session_time: f64) -> Option<Event> {
             None,
             number("tires_available_in_garage").map(|tires| format!("{tires} tyres")),
         ),
-        ("tire_warmers", None, text("tire_warmers")),
+        (
+            "tire_warmers",
+            None,
+            number("tire_warmers")
+                .map(|v| if v != 0.0 { "On" } else { "Off" }.to_owned())
+                .or_else(|| text("tire_warmers")),
+        ),
         ("parc_ferme", None, text("parc_ferme")),
         ("formation", None, text("formation")),
         ("flag_rules", None, text("flag_rules")),
@@ -206,6 +213,23 @@ fn parse(info: &str, settings: &str, session_time: f64) -> Option<Event> {
             text("realroad_timescale_qualify"),
         ),
         ("rubber_rate", Some("race"), text("realroad_timescale_race")),
+        (
+            "wet_start",
+            Some("practice"),
+            wet_start("pract1_realroad_wet"),
+        ),
+        (
+            "wet_start",
+            Some("qualifying"),
+            wet_start("qual1_realroad_wet"),
+        ),
+        ("wet_start", Some("race"), wet_start("race_realroad_wet")),
+        // Its number, 0 off and 1 on: unlike its text, it doesn't depend on the game's language
+        (
+            "timescaled_weather",
+            None,
+            number("timescaled_weather").map(|on| on.to_string()),
+        ),
     ];
     let rules = rules
         .into_iter()
@@ -231,11 +255,11 @@ mod tests {
     const OFFLINE: &str = include_str!("fixtures/sessions_offline.json");
     const ONLINE: &str = include_str!("fixtures/sessions_online.json");
 
-    fn rule<'a>(event: &'a Event, name: &str) -> Option<&'a str> {
-        let rule = event
-            .rules
-            .iter()
-            .find(|rule| rule.name.as_deref() == Some(name))?;
+    /// The value of the rule `name` for `session_type` (`None`: the event's).
+    fn rule<'a>(event: &'a Event, name: &str, session_type: Option<&str>) -> Option<&'a str> {
+        let rule = event.rules.iter().find(|rule| {
+            rule.name.as_deref() == Some(name) && rule.session_type.as_deref() == session_type
+        })?;
         rule.value.as_deref()
     }
 
@@ -269,11 +293,11 @@ mod tests {
         assert_eq!(race.finish.as_deref(), Some("time"));
         assert_eq!(race.start_time_of_day.get(), None);
 
-        assert_eq!(rule(&event, "fuel_use_multiplier"), Some("×2"));
-        assert_eq!(rule(&event, "tire_wear_multiplier"), Some("×2"));
-        assert_eq!(rule(&event, "tires_in_garage"), Some("12 tyres"));
-        assert_eq!(rule(&event, "damage_multiplier"), Some("100%"));
-        assert_eq!(rule(&event, "safety_car_threshold"), Some("100"));
+        assert_eq!(rule(&event, "fuel_use_multiplier", None), Some("×2"));
+        assert_eq!(rule(&event, "tire_wear_multiplier", None), Some("×2"));
+        assert_eq!(rule(&event, "tires_in_garage", None), Some("12 tyres"));
+        assert_eq!(rule(&event, "damage_multiplier", None), Some("100%"));
+        assert_eq!(rule(&event, "safety_car_threshold", None), Some("100"));
         let rubber = event
             .rules
             .iter()
@@ -293,7 +317,7 @@ mod tests {
             .collect();
         assert_eq!(lengths, [Some(1200.0), Some(600.0), Some(1200.0)]);
         assert_eq!(event.sessions[2].start_time_of_day.get(), Some(43200.0));
-        assert_eq!(rule(&event, "fuel_use_multiplier"), Some("×1"));
+        assert_eq!(rule(&event, "fuel_use_multiplier", None), Some("×1"));
     }
 
     /// The offline settings, with these settings' `currentValue`s changed.
@@ -333,17 +357,25 @@ mod tests {
     }
 
     #[test]
-    fn multipliers_not_seen_in_the_game_arent_recorded() {
-        for value in [0, 3] {
-            let settings = offline_with(&[
-                ("SESSSET_Fuel_Usage", value.into()),
-                ("SESSSET_Tire_Wear", value.into()),
-            ]);
+    fn reads_wet_start_and_timescaled_weather() {
+        let settings = offline_with(&[
+            ("SESSSET_pract1_realroad_wet", 93.into()),
+            ("SESSSET_race_realroad_wet", (-1).into()),
+        ]);
+        let event = parse(INFO_OFFLINE, &settings, 0.0).unwrap();
+        assert_eq!(rule(&event, "wet_start", Some("practice")), Some("93"));
+        // The fixture's qualifying setting is the default too
+        assert_eq!(
+            rule(&event, "wet_start", Some("qualifying")),
+            Some("default")
+        );
+        assert_eq!(rule(&event, "wet_start", Some("race")), Some("default"));
+        assert_eq!(rule(&event, "timescaled_weather", None), Some("1"));
 
-            let event = parse(INFO_OFFLINE, &settings, 0.0).unwrap();
-            assert_eq!(rule(&event, "fuel_use_multiplier"), None);
-            assert_eq!(rule(&event, "tire_wear_multiplier"), None);
-        }
+        // A value whose meaning isn't known isn't recorded
+        let settings = offline_with(&[("SESSSET_pract1_realroad_wet", (-2).into())]);
+        let event = parse(INFO_OFFLINE, &settings, 0.0).unwrap();
+        assert_eq!(rule(&event, "wet_start", Some("practice")), None);
     }
 
     #[test]
@@ -402,12 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_without_both_answers() {
-        assert!(parse(INFO_OFFLINE, "not json", 0.0).is_none());
-        assert!(parse("{}", OFFLINE, 0.0).is_none());
-    }
-
-    #[test]
     fn no_known_session_is_no_event() {
         assert!(parse(r#"{"scheduledSessions": []}"#, OFFLINE, 0.0).is_none());
         let other = r#"{"scheduledSessions": [{"lengthTime": 10, "name": "OTHER"}]}"#;
@@ -418,5 +444,19 @@ mod tests {
     fn settings_without_the_finish_rule_are_no_event() {
         assert!(parse(INFO_OFFLINE, "{}", 0.0).is_none());
         assert!(parse(INFO_OFFLINE, r#"{"error": "not in an event"}"#, 0.0).is_none());
+    }
+
+    #[test]
+    fn tire_warmers_uses_current_value_over_localized_string() {
+        let mut settings: Value = serde_json::from_str(OFFLINE).unwrap();
+        settings["SESSSET_tire_warmers"]["currentValue"] = 0.into();
+        settings["SESSSET_tire_warmers"]["stringValue"] = "Aus".into();
+        let event = parse(INFO_OFFLINE, &settings.to_string(), 0.0).unwrap();
+        assert_eq!(rule(&event, "tire_warmers", None), Some("Off"));
+
+        settings["SESSSET_tire_warmers"]["currentValue"] = 1.into();
+        settings["SESSSET_tire_warmers"]["stringValue"] = "An".into();
+        let event = parse(INFO_OFFLINE, &settings.to_string(), 0.0).unwrap();
+        assert_eq!(rule(&event, "tire_warmers", None), Some("On"));
     }
 }

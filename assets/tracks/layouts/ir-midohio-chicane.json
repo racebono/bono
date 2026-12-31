@@ -1,0 +1,85 @@
+{
+  "name": "Mid-Ohio Sports Car Course - Chicane",
+  "country": "USA",
+  "length": 3578,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.058692,
+      "end": 0.131358,
+      "marker": 0.095025
+    },
+    {
+      "number": 2,
+      "name": "The Chicane",
+      "start": 0.172163,
+      "end": 0.226383,
+      "marker": 0.199273
+    },
+    {
+      "name": "Keyhole",
+      "start": 0.22834,
+      "end": 0.302404,
+      "marker": 0.265372
+    },
+    {
+      "number": 3,
+      "start": 0.398267,
+      "end": 0.433203,
+      "marker": 0.415735
+    },
+    {
+      "number": 4,
+      "start": 0.525433,
+      "end": 0.568753,
+      "marker": 0.547093
+    },
+    {
+      "number": 6,
+      "name": "Madness",
+      "start": 0.569033,
+      "end": 0.609279,
+      "marker": 0.589156
+    },
+    {
+      "number": 7,
+      "name": "The Esses",
+      "start": 0.610676,
+      "end": 0.709894,
+      "marker": 0.660285
+    },
+    {
+      "number": 8,
+      "name": "Thunder Valley",
+      "start": 0.711291,
+      "end": 0.762996,
+      "marker": 0.737144
+    },
+    {
+      "number": 10,
+      "start": 0.804919,
+      "end": 0.835662,
+      "marker": 0.820291
+    },
+    {
+      "number": 11,
+      "start": 0.835942,
+      "end": 0.873393,
+      "marker": 0.854667
+    },
+    {
+      "number": 12,
+      "name": "The Carousel",
+      "start": 0.87479,
+      "end": 0.941867,
+      "marker": 0.908329
+    },
+    {
+      "number": 13,
+      "start": 0.942146,
+      "end": 0.97289,
+      "marker": 0.957518
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "name": "Charlotte Motor Speedway - Roval 2025",
+  "country": "USA",
+  "length": 3616,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.042561,
+      "end": 0.08064,
+      "marker": 0.061601
+    },
+    {
+      "number": 2,
+      "start": 0.102884,
+      "end": 0.131876,
+      "marker": 0.11738
+    },
+    {
+      "number": 3,
+      "start": 0.165031,
+      "end": 0.192257,
+      "marker": 0.178644
+    },
+    {
+      "number": 4,
+      "start": 0.195738,
+      "end": 0.226751,
+      "marker": 0.211244
+    },
+    {
+      "number": 5,
+      "start": 0.275505,
+      "end": 0.308345,
+      "marker": 0.291925
+    },
+    {
+      "number": 6,
+      "start": 0.318972,
+      "end": 0.351869,
+      "marker": 0.33542
+    },
+    {
+      "number": 7,
+      "start": 0.36345,
+      "end": 0.390314,
+      "marker": 0.376882
+    },
+    {
+      "number": 8,
+      "start": 0.403287,
+      "end": 0.435573,
+      "marker": 0.41943
+    },
+    {
+      "number": 9,
+      "name": "NASCAR 2",
+      "start": 0.491427,
+      "end": 0.583518,
+      "marker": 0.537472
+    },
+    {
+      "number": 10,
+      "name": "The First Chicane",
+      "start": 0.671802,
+      "end": 0.720836,
+      "marker": 0.696319
+    },
+    {
+      "number": 11,
+      "name": "NASCAR 3",
+      "start": 0.744192,
+      "end": 0.82854,
+      "marker": 0.786366
+    },
+    {
+      "number": 12,
+      "name": "NASCAR 4",
+      "start": 0.828816,
+      "end": 0.92146,
+      "marker": 0.875138
+    },
+    {
+      "number": 13,
+      "name": "The Second Chicane",
+      "start": 0.951543,
+      "end": 0.985278,
+      "marker": 0.96841
+    }
+  ]
+}

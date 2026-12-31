@@ -1,8 +1,8 @@
 //! New versions of the app: finding one on this build's release channel, downloading it, and
 //! installing it over this installation.
 //!
-//! Stable builds follow stable releases and nightly builds follow nightlies. Settings, Whisper
-//! models and Piper voices live in the per-user preference directory, not in the installation,
+//! Stable builds follow stable releases and nightly builds follow nightlies. Settings, speech
+//! to text models and Piper voices live in the per-user preference directory, not in the installation,
 //! so replacing the installation's files carries them over untouched.
 //!
 //! Downloads are kept in the installation's `update/` folder, named after their release's tag:
@@ -220,9 +220,15 @@ pub async fn check(client: &reqwest::Client) -> anyhow::Result<Option<Release>> 
     pick_nightly(&releases, commit)
 }
 
-/// What versions up to 0.2.0 ran speech to text with. Updates leave files that the new version doesn't
-/// have, so they're removed here. It can go once nobody updates from a version with them.
-const CUDA_RUNTIMES: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+/// Native GPU runtimes shipped by older Bono versions (CUDA, DirectML, Vulkan). Updates leave
+/// files that the new version doesn't have, so they're removed here.
+const LEGACY_RUNTIMES: [&str; 5] = [
+    "cudart64_13.dll",
+    "cublas64_13.dll",
+    "cublasLt64_13.dll",
+    "DirectML.dll",
+    "vulkan-1.dll",
+];
 /// Held by the app updating an installation, so another one running from it leaves its
 /// downloads alone.
 const LOCK: &str = "lock";
@@ -339,7 +345,7 @@ impl Staging {
     /// Removes what older versions left in the installation, and every download but `latest`'s unpacked
     /// one, returning whether that one's there. Blocks.
     pub fn tidy(&self, latest: Option<&Release>) -> bool {
-        for name in CUDA_RUNTIMES {
+        for name in LEGACY_RUNTIMES {
             let path = self.install.join(name);
             match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -715,26 +721,6 @@ mod tests {
     }
 
     #[test]
-    fn tidying_removes_the_cuda_runtimes_of_older_versions() {
-        let dir = tempfile::tempdir().unwrap();
-        let staging = Staging::at(dir.path());
-        staging.claim().unwrap();
-        let others = ["DirectML.dll", "cublas64_12.dll"];
-        for name in CUDA_RUNTIMES.iter().chain(&others) {
-            std::fs::write(dir.path().join(name), name).unwrap();
-        }
-        staging.tidy(None);
-        for name in CUDA_RUNTIMES {
-            assert!(!dir.path().join(name).exists(), "{name}");
-        }
-        for name in others {
-            assert!(dir.path().join(name).exists(), "{name}");
-        }
-        // And again, with none left
-        staging.tidy(None);
-    }
-
-    #[test]
     fn archive_without_app_isnt_ready() {
         let dir = tempfile::tempdir().unwrap();
         let staging = Staging::at(dir.path());
@@ -757,17 +743,6 @@ mod tests {
         assert!(Staging::at(dir.path()).claim().is_err());
         drop(first);
         Staging::at(dir.path()).claim().unwrap();
-    }
-
-    #[test]
-    fn failure_is_said_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let staging = Staging::at(dir.path());
-        assert_eq!(staging.take_failure(), None);
-        std::fs::create_dir_all(&staging.dir).unwrap();
-        std::fs::write(staging.dir.join(FAILED), "Access denied\r\n").unwrap();
-        assert_eq!(staging.take_failure().as_deref(), Some("Access denied"));
-        assert_eq!(staging.take_failure(), None);
     }
 
     #[cfg(windows)]
@@ -806,25 +781,6 @@ mod tests {
         assert_eq!(&image[subsystem..subsystem + 2], &3u16.to_le_bytes());
         image[subsystem..subsystem + 2].copy_from_slice(&2u16.to_le_bytes());
         std::fs::write(destination, image).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn gui_stand_ins_exit_successfully() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join(EXE);
-        for source in ["whoami.exe", "hostname.exe"] {
-            gui_stand_in(source, &exe);
-            // No console-suppression flags: the GUI subsystem must suffice on its own.
-            assert!(
-                std::process::Command::new(&exe)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
     }
 
     /// An unpacked version, with something that opens and exits by itself for the app

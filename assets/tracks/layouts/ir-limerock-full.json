@@ -1,0 +1,50 @@
+{
+  "name": "Lime Rock Park - 2008 - Full Course",
+  "country": "USA",
+  "length": 2360,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Big Bend",
+      "start": 0.080508,
+      "end": 0.211864,
+      "marker": 0.146186
+    },
+    {
+      "number": 2,
+      "name": "Lefthander",
+      "start": 0.233051,
+      "end": 0.307203,
+      "marker": 0.270127
+    },
+    {
+      "number": 3,
+      "name": "Righthander",
+      "start": 0.317797,
+      "end": 0.368644,
+      "marker": 0.34322
+    },
+    {
+      "number": 4,
+      "name": "Uphill",
+      "start": 0.485169,
+      "end": 0.576271,
+      "marker": 0.53072
+    },
+    {
+      "number": 5,
+      "name": "West Bend",
+      "start": 0.639831,
+      "end": 0.720339,
+      "marker": 0.680085
+    },
+    {
+      "number": 6,
+      "name": "Downhill",
+      "start": 0.775424,
+      "end": 0.868644,
+      "marker": 0.822034
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "name": "Tsukuba Circuit - 2000 Full",
+  "country": "Japan",
+  "length": 2084,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.070301,
+      "end": 0.171474,
+      "marker": 0.120888
+    },
+    {
+      "number": 2,
+      "start": 0.192797,
+      "end": 0.235117,
+      "marker": 0.213957
+    },
+    {
+      "number": 3,
+      "start": 0.242241,
+      "end": 0.272959,
+      "marker": 0.2576
+    },
+    {
+      "number": 4,
+      "start": 0.284752,
+      "end": 0.345526,
+      "marker": 0.315139
+    },
+    {
+      "number": 5,
+      "start": 0.376112,
+      "end": 0.429636,
+      "marker": 0.402874
+    },
+    {
+      "number": 6,
+      "start": 0.437706,
+      "end": 0.501482,
+      "marker": 0.469594
+    },
+    {
+      "number": 7,
+      "start": 0.506987,
+      "end": 0.540761,
+      "marker": 0.523874
+    },
+    {
+      "number": 8,
+      "start": 0.56648,
+      "end": 0.631555,
+      "marker": 0.599018
+    },
+    {
+      "number": 9,
+      "start": 0.827415,
+      "end": 0.973442,
+      "marker": 0.900429
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+{
+  "name": "Circuit Zandvoort - Modern - Grand Prix",
+  "length": 4259.0,
+  "source": "Bono track catalog (MIT); geometry © bacinger/f1-circuits (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0881,
+      "marker": 0.0952,
+      "end": 0.121,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.1715,
+      "marker": 0.1786,
+      "end": 0.1903,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.2009,
+      "marker": 0.208,
+      "end": 0.2315,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.2973,
+      "marker": 0.3067,
+      "end": 0.3125,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.3372,
+      "marker": 0.3525,
+      "end": 0.3642,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.3889,
+      "marker": 0.4171,
+      "end": 0.4441,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.4876,
+      "marker": 0.5464,
+      "end": 0.5675,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.5898,
+      "marker": 0.5992,
+      "end": 0.6251,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.7367,
+      "marker": 0.7438,
+      "end": 0.7496,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.7508,
+      "marker": 0.7555,
+      "end": 0.7767,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.8295,
+      "marker": 0.8436,
+      "end": 0.8566,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 12,
+      "start": 0.8695,
+      "marker": 0.8953,
+      "end": 0.9353,
+      "direction": 1,
+      "scale": 4
+    }
+  ]
+}

@@ -1,0 +1,111 @@
+{
+  "name": "WeatherTech Raceway Laguna Seca",
+  "country": "US",
+  "length": 3602,
+  "source": "Bono track catalog (MIT); LMU-Telemetry-Lab (MIT); CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "direction": 0,
+      "scale": 5,
+      "start": 0.0449,
+      "marker": 0.0589,
+      "end": 0.0729
+    },
+    {
+      "number": 2,
+      "name": "Andretti Hairpin",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.115,
+      "marker": 0.136,
+      "end": 0.1571
+    },
+    {
+      "number": 3,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.2048,
+      "marker": 0.2216,
+      "end": 0.2384
+    },
+    {
+      "number": 4,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.2805,
+      "marker": 0.2987,
+      "end": 0.317
+    },
+    {
+      "number": 5,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.4151,
+      "marker": 0.4376,
+      "end": 0.46
+    },
+    {
+      "number": 6,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.5358,
+      "marker": 0.5484,
+      "end": 0.561
+    },
+    {
+      "number": 7,
+      "direction": 1,
+      "scale": 5,
+      "start": 0.605,
+      "marker": 0.615,
+      "end": 0.625
+    },
+    {
+      "number": 8,
+      "name": "The Corkscrew",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.6788,
+      "marker": 0.6942,
+      "end": 0.7097
+    },
+    {
+      "number": 9,
+      "name": "Rainey Curve",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.7405,
+      "marker": 0.7658,
+      "end": 0.791
+    },
+    {
+      "number": 10,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.8219,
+      "marker": 0.8359,
+      "end": 0.8499
+    },
+    {
+      "number": 11,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.906,
+      "marker": 0.9173,
+      "end": 0.9285
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9285,
+      "end": 0.0449
+    },
+    {
+      "name": "Rahal Straight",
+      "start": 0.561,
+      "end": 0.605
+    }
+  ]
+}

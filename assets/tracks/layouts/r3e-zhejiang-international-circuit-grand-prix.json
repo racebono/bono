@@ -1,0 +1,151 @@
+{
+  "name": "Zhejiang International Circuit - Grand Prix",
+  "length": 3200.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.064,
+      "marker": 0.075,
+      "end": 0.0906,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.0921,
+      "marker": 0.0984,
+      "end": 0.1062,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.114,
+      "marker": 0.1202,
+      "end": 0.1577,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.1733,
+      "marker": 0.1796,
+      "end": 0.2014,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2186,
+      "marker": 0.2327,
+      "end": 0.2436,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.2561,
+      "marker": 0.2701,
+      "end": 0.2967,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.3451,
+      "marker": 0.3513,
+      "end": 0.367,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.3685,
+      "marker": 0.3795,
+      "end": 0.4107,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.4122,
+      "marker": 0.4247,
+      "end": 0.4513,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.456,
+      "marker": 0.4591,
+      "end": 0.4747,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 11,
+      "start": 0.4825,
+      "marker": 0.495,
+      "end": 0.5044,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.5075,
+      "marker": 0.5122,
+      "end": 0.5247,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 13,
+      "start": 0.5262,
+      "marker": 0.5325,
+      "end": 0.5512,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.6012,
+      "marker": 0.6137,
+      "end": 0.6309,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 15,
+      "start": 0.6668,
+      "marker": 0.6808,
+      "end": 0.6949,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 16,
+      "start": 0.7511,
+      "marker": 0.7558,
+      "end": 0.7605,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 17,
+      "start": 0.7636,
+      "marker": 0.7761,
+      "end": 0.7808,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 18,
+      "start": 0.901,
+      "marker": 0.9182,
+      "end": 0.9307,
+      "direction": 0,
+      "scale": 2
+    }
+  ]
+}

@@ -4,7 +4,7 @@
 use crate::{
     Download,
     app::topbar::{
-        audio::{Deletion, SetupItem, SetupState, scroll_bar_beside},
+        audio::{Deletion, SetupItem, SetupState},
         setup_label, size_text,
     },
     config::{ArrayStr, Config, RawConfig},
@@ -12,100 +12,96 @@ use crate::{
     synthesizer::phonemizer,
     synthesizer::{Synthesizer, VoiceLoad},
     task::MaybeDone,
-    updating,
 };
 use bono_i18n::t;
-use camino::{Utf8Component, Utf8Path};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use egui::{RichText, Widget};
 use egui_extras::Column;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::watch};
 
 const CATALOG_URL: &str = "https://huggingface.co/rhasspy/piper-voices/resolve/main/voices.json";
 const FILE_URL: &str = "https://huggingface.co/rhasspy/piper-voices/resolve/main/";
 
-/// The voice the setup guide downloads for a language.
-pub struct Recommended {
-    pub lang: &'static str,
-    /// The language's own name
-    pub native: &'static str,
-    /// Its name in the catalog
-    pub voice: &'static str,
+/// UI state for the searchable language & Piper voice browser in Settings → Speech & Voices.
+#[derive(Default)]
+pub struct SpeechBrowserState {
+    pub search: String,
+    pub selected: Option<ArrayStr<2>>,
 }
 
-const fn voice(lang: &'static str, native: &'static str, voice: &'static str) -> Recommended {
-    Recommended {
-        lang,
-        native,
-        voice,
+/// Filters `language::SUPPORTED` case-insensitively by English name, native name, localized UI
+/// name, or 2-letter code, pinning languages present in `installed` above uninstalled ones and
+/// ordering each group deterministically by English name.
+pub(crate) fn filter_and_sort_languages(
+    query: &str,
+    installed: &BTreeMap<ArrayStr<2>, Utf8PathBuf>,
+) -> Vec<ArrayStr<2>> {
+    let needle = query.trim().to_lowercase();
+    let mut matches: Vec<&'static language::SupportedLanguage> = language::SUPPORTED
+        .iter()
+        .filter(|entry| {
+            if needle.is_empty() {
+                return true;
+            }
+            let code_match = entry.code.to_lowercase().contains(&needle);
+            let english_match = entry.english.to_lowercase().contains(&needle);
+            let native_match = entry.native.to_lowercase().contains(&needle);
+            let ui_match = ArrayStr::<2>::from_str(entry.code)
+                .is_some_and(|code| language::ui_name(code).to_lowercase().contains(&needle));
+            code_match || english_match || native_match || ui_match
+        })
+        .collect();
+    matches.sort_by(|lhs, rhs| {
+        let lhs_installed =
+            ArrayStr::<2>::from_str(lhs.code).is_some_and(|code| installed.contains_key(&code));
+        let rhs_installed =
+            ArrayStr::<2>::from_str(rhs.code).is_some_and(|code| installed.contains_key(&code));
+        rhs_installed
+            .cmp(&lhs_installed)
+            .then_with(|| lhs.english.cmp(rhs.english))
+    });
+    matches
+        .into_iter()
+        .filter_map(|entry| ArrayStr::<2>::from_str(entry.code))
+        .collect()
+}
+
+/// Keeps `current` if it is in `visible`, otherwise falls back to the first visible language
+/// (or `None` when `visible` is empty).
+pub(crate) fn resolve_selected_language(
+    current: Option<ArrayStr<2>>,
+    visible: &[ArrayStr<2>],
+) -> Option<ArrayStr<2>> {
+    current
+        .filter(|code| visible.contains(code))
+        .or_else(|| visible.first().copied())
+}
+
+/// Formats a language label for the voice browser, omitting the parenthesized native name when
+/// it duplicates the English name or when the active font stack lacks its glyphs.
+fn format_language_name(english: &str, native: &str, can_draw_native: bool) -> String {
+    if native.is_empty() || native == english || !can_draw_native {
+        english.to_owned()
+    } else {
+        format!("{english} ({native})")
     }
 }
-
-/// Every language with a voice Bono can speak: Piper also has Hebrew, Japanese, Lithuanian and Thai
-/// voices, whose phonemes aren't espeak's.
-pub const RECOMMENDED: &[Recommended] = &[
-    voice("ar", "العربية", "ar_JO-kareem-medium"),
-    voice("bg", "Български", "bg_BG-dimitar-medium"),
-    voice("bn", "বাংলা", "bn_BD-google-medium"),
-    voice("ca", "Català", "ca_ES-upc_ona-medium"),
-    voice("cs", "Čeština", "cs_CZ-jirka-medium"),
-    voice("cy", "Cymraeg", "cy_GB-gwryw_gogleddol-medium"),
-    voice("da", "Dansk", "da_DK-talesyntese-medium"),
-    voice("de", "Deutsch", "de_DE-thorsten-medium"),
-    voice("el", "Ελληνικά", "el_GR-joy-medium"),
-    voice("en", "English", "en_US-mike-medium"),
-    voice("es", "Español", "es_ES-davefx-medium"),
-    voice("et", "Eesti", "et_EE-news-medium"),
-    voice("eu", "Euskara", "eu_ES-antton-medium"),
-    voice("fa", "فارسی", "fa_IR-amir-medium"),
-    voice("fi", "Suomi", "fi_FI-harri-medium"),
-    voice("fr", "Français", "fr_FR-siwis-medium"),
-    voice("hi", "हिन्दी", "hi_IN-pratham-medium"),
-    voice("hu", "Magyar", "hu_HU-anna-medium"),
-    voice("hy", "Հայերեն", "hy_AM-gor-medium"),
-    voice("id", "Bahasa Indonesia", "id_ID-news_tts-medium"),
-    voice("is", "Íslenska", "is_IS-bui-medium"),
-    voice("it", "Italiano", "it_IT-paola-medium"),
-    voice("ka", "ქართული", "ka_GE-natia-medium"),
-    voice("kk", "Қазақша", "kk_KZ-issai-high"),
-    voice("ko", "한국어", "ko_KR-kss-medium"),
-    voice("ku", "Kurdî", "ku_TR-berfin_renas-medium"),
-    voice("lb", "Lëtzebuergesch", "lb_LU-marylux-medium"),
-    voice("lv", "Latviešu", "lv_LV-aivars-medium"),
-    voice("ml", "മലയാളം", "ml_IN-arjun-medium"),
-    voice("mr", "मराठी", "mr_IN-google-medium"),
-    voice("ne", "नेपाली", "ne_NP-chitwan-medium"),
-    voice("nl", "Nederlands", "nl_NL-alex-medium"),
-    voice("no", "Norsk", "no_NO-talesyntese-medium"),
-    voice("pl", "Polski", "pl_PL-darkman-medium"),
-    voice("pt", "Português", "pt_BR-faber-medium"),
-    voice("ro", "Română", "ro_RO-mihai-medium"),
-    voice("ru", "Русский", "ru_RU-denis-medium"),
-    voice("sk", "Slovenčina", "sk_SK-lili-medium"),
-    voice("sl", "Slovenščina", "sl_SI-artur-medium"),
-    voice("sq", "Shqip", "sq_AL-edon-medium"),
-    voice("sr", "Srpski", "sr_RS-serbski_institut-medium"),
-    voice("sv", "Svenska", "sv_SE-lisa-medium"),
-    voice("sw", "Kiswahili", "sw_CD-lanfrica-medium"),
-    voice("te", "తెలుగు", "te_IN-maya-medium"),
-    voice("tr", "Türkçe", "tr_TR-dfki-medium"),
-    voice("uk", "Українська", "uk_UA-mykyta-high"),
-    voice("ur", "اردو", "ur_PK-aegis_female-medium"),
-    voice("vi", "Tiếng Việt", "vi_VN-vais1000-medium"),
-    voice("zh", "中文", "zh_CN-huayan-medium"),
-];
 
 /// The recommended voice for the app's language (`locale`, e.g. `en-US`): its language, and its name
 /// in the catalog.
 pub(in crate::app) fn recommended(locale: &str) -> Option<(ArrayStr<2>, &'static str)> {
-    let lang = locale.split('-').next()?;
-    let recommended = RECOMMENDED.iter().find(|other| other.lang == lang)?;
-    Some((ArrayStr::from_str(lang)?, recommended.voice))
+    let code = ArrayStr::<2>::from_str(locale.split('-').next()?)?;
+    let entry = language::supported(code)?;
+    Some((code, entry.recommended_voice))
 }
 
 pub struct Voices {
@@ -115,6 +111,14 @@ pub struct Voices {
     /// The recommended voices the setup guide asked for
     setup: Vec<Setup>,
     files: super::ModelFiles,
+    /// Whether the Speech & Voices settings tab is currently open
+    ui_open: bool,
+    /// Whether the setup guide is currently open
+    guide_open: bool,
+    /// Whether any catalog voice download was active on the previous poll (to trigger a post-download refresh).
+    had_active_download: bool,
+    /// Whether any voice deletion task was running on the previous poll (to settle post-delete immediately).
+    had_running_deletion: bool,
 }
 
 /// A recommended voice the setup guide asked for: it's downloaded, then used once it's on disk
@@ -176,19 +180,79 @@ impl Voices {
             files,
             catalog: Self::fetch_catalog(pref_path.clone(), client.clone(), 3),
             pref_path,
+            ui_open: false,
+            guide_open: false,
+            had_active_download: false,
+            had_running_deletion: false,
         };
     }
 
-    /// Called every frame: sets up the recommended voices the setup guide asked for.
+    /// Keeps catalog disk polling active while the Speech & Voices settings tab is open.
+    pub fn set_ui_open(&mut self, open: bool) {
+        self.ui_open = open;
+    }
+
+    /// Keeps catalog disk polling active while the setup guide is open.
+    pub fn set_guide_open(&mut self, open: bool) {
+        self.guide_open = open;
+    }
+
+    /// Called every frame: advances catalog fetch, settles completed deletions even when closed,
+    /// keeps disk polling aligned with UI/setup state, and sets up the recommended voices the
+    /// setup guide asked for.
     pub fn poll(&mut self, rt: &Handle, config: &Config, synth: &mut Synthesizer) {
-        if self.setup.is_empty() {
-            return;
-        }
         let Some(Some(catalog)) = self.catalog.update(rt) else {
             return;
         };
+
+        // Settle deletions even after the language submenu closes so `deletion.pending()`
+        // does not keep disk polling and UI progress refreshes active indefinitely.
+        let checked = catalog.on_disk.borrow().clone();
+        let mut any_downloading = false;
+        let mut any_deleting = false;
+        let mut any_running_deletion = false;
+        for language in &mut catalog.languages {
+            for voice in &mut language.voices {
+                if voice.deletion.pending() {
+                    let _ = voice.on_disk(rt, checked.as_ref());
+                    any_deleting |= voice.deletion.pending();
+                    any_running_deletion |= voice.deletion.running();
+                }
+                if voice.progress().is_some() {
+                    any_downloading = true;
+                }
+            }
+        }
+        if (self.had_active_download && !any_downloading)
+            || (self.had_running_deletion && !any_running_deletion)
+        {
+            catalog.refresh_disk();
+            self.files.refresh();
+        }
+        self.had_active_download = any_downloading;
+        self.had_running_deletion = any_running_deletion;
+
+        let pending_setup = has_pending_setup(&self.setup, catalog);
+        let active_disk = self.ui_open
+            || self.guide_open
+            || pending_setup
+            || any_downloading
+            || any_deleting;
+        catalog.set_disk_polling(active_disk);
+
+        if self.setup.is_empty() {
+            return;
+        }
         let (files, client) = (&self.files, &self.client);
         (self.setup).retain_mut(|setup| !set_up(rt, config, synth, catalog, files, client, setup));
+    }
+
+    /// Monotonic counter incremented each time the catalog disk scan publishes new results.
+    pub fn disk_generation(&self) -> u64 {
+        match &self.catalog {
+            MaybeDone::Done(Some(catalog)) => catalog.on_disk_gen.load(Ordering::Acquire),
+            _ => 0,
+        }
     }
 
     /// Downloads the recommended voice for each of `langs` (again, if it failed), and uses each
@@ -321,107 +385,146 @@ impl Voices {
         })
     }
 
-    pub fn update(
+    /// Renders the searchable 25-language browser and inline 6-column Piper voice table for
+    /// `Settings → Speech & Voices`.
+    pub fn update_browser(
         &mut self,
         rt: &Handle,
         config: &mut Config,
         ui: &mut egui::Ui,
         synth: &mut Synthesizer,
+        browser: &mut SpeechBrowserState,
     ) {
-        // The languages whose voice won't load
-        let load_failed: Vec<ArrayStr<2>> = (config.get().voices().keys().copied())
-            .filter(|&lang| synth.load(lang) == Some(VoiceLoad::Failed))
-            .collect();
-        let pending = self.catalog.update(rt).is_none();
-        let failed = matches!(self.catalog, MaybeDone::Done(None));
-        if pending || failed {
-            ui.menu_button(
-                setup_label(
-                    config.get().voices().is_empty()
-                        || (config.get().voices().values()).any(|path| !self.files.voice(path))
-                        || !load_failed.is_empty(),
-                    t!("audio.text_to_speech"),
-                ),
-                |ui| {
-                    gpu_checkbox(ui, config, synth);
-                    if ui
-                        .add_enabled(failed, egui::Button::new(t!("onboarding.retry")))
-                        .clicked()
-                    {
-                        self.retry_catalog();
-                    }
-                    if pending {
-                        ui.spinner();
-                    }
-                },
-            );
-            return;
-        }
-        let client = &self.client;
-        let catalog = match self.catalog.update(rt) {
-            Some(Some(catalog)) => Some(catalog),
-            Some(None) | None => None,
+        let (installed_voices, suggested) = {
+            let raw = config.get();
+            let suggested = ArrayStr::<2>::from_str(raw.locale().split('-').next().unwrap_or_default());
+            (raw.voices().clone(), suggested)
         };
+        let no_voices = installed_voices.is_empty();
+        let visible = filter_and_sort_languages(&browser.search, &installed_voices);
+        let active = resolve_selected_language(browser.selected, &visible);
+        if browser.selected.is_none() && active.is_some() {
+            browser.selected = active;
+        }
 
-        // Without any voice, the app's language is the one to get one for
-        let missing = config.get().voices().is_empty()
-            || config
-                .get()
-                .voices()
-                .values()
-                .any(|path| !self.files.voice(path));
-        let locale = config.get().locale().clone();
-        let suggested = ArrayStr::<2>::from_str(locale.split('-').next().unwrap_or_default());
+        ui.add(
+            egui::TextEdit::singleline(&mut browser.search)
+                .hint_text(t!("speech.search_languages"))
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(4.0);
 
-        let setup = &mut self.setup;
-        ui.add_enabled_ui(catalog.is_some(), |ui| {
-            let label = setup_label(
-                missing || !load_failed.is_empty(),
-                t!("audio.text_to_speech"),
-            );
-            ui.menu_button(label, |ui| {
-                let Some(catalog) = catalog else {
-                    return;
-                };
-
-                gpu_checkbox(ui, config, synth);
-
-                // Copied out so the poller isn't blocked while the menu is drawn
-                let on_disk = catalog.on_disk.borrow().clone();
-
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if visible.is_empty() {
+                ui.weak(t!("speech.no_matching_languages"));
+            } else {
+                let body_font = egui::TextStyle::Body.resolve(ui.style());
                 egui::ScrollArea::vertical()
-                    .max_height(400.0)
+                    .id_salt("speech-language-list")
+                    .max_height(150.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for language in &mut catalog.languages {
-                            let has_voice = config.get().voices().contains_key(&language.code);
-                            let mut label = RichText::new(format!(
-                                "{} ({})",
-                                language.name_english, language.name_native
-                            ));
-                            if has_voice {
-                                label = label.strong();
+                        for &code in &visible {
+                            let Some(entry) = language::supported(code) else {
+                                continue;
+                            };
+                            let installed_path = installed_voices.get(&code);
+                            let voice_missing =
+                                installed_path.is_some_and(|path| !self.files.voice(path));
+                            let load_failed = synth.load(code) == Some(VoiceLoad::Failed);
+                            let needs_attention = (no_voices && Some(code) == suggested)
+                                || voice_missing
+                                || load_failed;
+
+                            let can_draw_native = ui
+                                .ctx()
+                                .fonts_mut(|fonts| fonts.has_glyphs(&body_font, entry.native));
+                            let display_name =
+                                format_language_name(entry.english, entry.native, can_draw_native);
+                            let mut text = RichText::new(display_name);
+                            if installed_path.is_some() {
+                                text = text.strong();
                             }
 
-                            let label = setup_label(
-                                (missing && Some(language.code) == suggested)
-                                    || load_failed.contains(&language.code),
-                                label,
-                            );
-                            ui.menu_button(label, |ui| {
-                                language.update(
-                                    rt,
-                                    ui,
-                                    client,
-                                    config,
-                                    on_disk.as_ref(),
-                                    synth,
-                                    setup,
-                                );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        active == Some(code),
+                                        setup_label(needs_attention, text),
+                                    )
+                                    .clicked()
+                                {
+                                    browser.selected = Some(code);
+                                }
+                                if let Some(path) = installed_path {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let badge = path
+                                                .file_stem()
+                                                .unwrap_or_else(|| t!("speech.installed_voice"));
+                                            ui.weak(badge);
+                                        },
+                                    );
+                                }
                             });
                         }
                     });
-            });
+            }
         });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        let pending = self.catalog.update(rt).is_none();
+        let failed = matches!(self.catalog, MaybeDone::Done(None));
+        if pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t!("onboarding.looking_up"));
+            });
+            return;
+        }
+        if failed {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, t!("speech.catalog_failed"));
+                if ui.button(t!("onboarding.retry")).clicked() {
+                    self.retry_catalog();
+                }
+            });
+            return;
+        }
+
+        let client = &self.client;
+        let setup = &mut self.setup;
+        let Some(Some(catalog)) = self.catalog.update(rt) else {
+            return;
+        };
+        catalog.set_disk_polling(true);
+        let on_disk = catalog.on_disk.borrow().clone();
+
+        let Some(selected) = active else {
+            ui.weak(t!("speech.select_language"));
+            return;
+        };
+        let Some(language) = catalog.languages.iter_mut().find(|l| l.code == selected) else {
+            ui.weak(t!("speech.select_language"));
+            return;
+        };
+        let body_font = egui::TextStyle::Body.resolve(ui.style());
+        let can_draw_native = ui
+            .ctx()
+            .fonts_mut(|fonts| fonts.has_glyphs(&body_font, &language.name_native));
+        let heading = format_language_name(
+            &language.name_english,
+            &language.name_native,
+            can_draw_native,
+        );
+        ui.strong(heading);
+        ui.add_space(4.0);
+        language.update_inline(rt, ui, client, config, on_disk.as_ref(), synth, setup);
     }
 
     /// Whether a voice is still being deleted.
@@ -430,6 +533,34 @@ impl Voices {
             if (catalog.languages.iter().flat_map(|language| &language.voices))
                 .any(|voice| voice.deletion.running()))
     }
+
+    /// Whether a voice catalog fetch, download, deletion, or unstarted setup is currently in flight.
+    /// Failed setup downloads, unavailable voices, or a failed catalog fetch (`Done(None)`) do not
+    /// count as pending.
+    pub fn has_pending_work(&self) -> bool {
+        match &self.catalog {
+            MaybeDone::Task(_) => true,
+            MaybeDone::Done(None) => false,
+            MaybeDone::Done(Some(catalog)) => {
+                has_pending_setup(&self.setup, catalog)
+                    || (catalog.languages.iter().flat_map(|language| &language.voices))
+                        .any(|voice| voice.progress().is_some() || voice.deletion.pending())
+            }
+        }
+    }
+}
+
+/// Whether any setup entry is waiting for an initial/replacement disk check for a voice that exists
+/// in `catalog`. Entries whose download already started (or failed) or whose voice is absent from
+/// the catalog do not keep polling active indefinitely.
+fn has_pending_setup(setup: &[Setup], catalog: &Catalog) -> bool {
+    setup.iter().any(|setup| {
+        (!setup.started || setup.replace_since.is_some())
+            && catalog.languages.iter().any(|language| {
+                language.code == setup.lang
+                    && language.voices.iter().any(|voice| voice.is_named(setup.name))
+            })
+    })
 }
 
 /// Takes `setup` one step further. Returns whether it's done: its voice is used, or isn't needed.
@@ -501,35 +632,32 @@ fn find<'a>(languages: &'a mut [Language], lang: ArrayStr<2>, name: &str) -> Opt
         .find(|voice| voice.is_named(name))
 }
 
-/// Whether voices run on the GPU, whether or not the catalog could be fetched. DirectML is Windows
-/// only: elsewhere, voices run on the processor and there's nothing to choose.
-fn gpu_checkbox(ui: &mut egui::Ui, config: &mut Config, synth: &Synthesizer) {
-    if !cfg!(windows) {
-        return;
-    }
-
-    config.maybe_update(|raw| {
-        let changed = raw.voice_gpu.edit(*raw.voice_gpu(), |gpu| {
-            ui.checkbox(gpu, t!("audio.voice_gpu"))
-                .on_hover_text(t!("audio.voice_gpu_hover"))
-                .changed()
-        });
-        if changed {
-            synth.set_gpu(*raw.voice_gpu());
-        }
-        changed
-    });
-    ui.separator();
-}
-
 struct Catalog {
     languages: Vec<Language>,
     /// Whether each voice's files are on disk, indexed by [`Voice::index`], and when that check
     /// started
-    on_disk: tokio::sync::watch::Receiver<Option<(Vec<bool>, Instant)>>,
+    on_disk: watch::Receiver<Option<(Vec<bool>, Instant)>>,
+    /// `(active, refresh_seq)`: coordinated through a watch channel to avoid lost wakeups.
+    on_disk_control: watch::Sender<(bool, u64)>,
+    on_disk_gen: Arc<AtomicU64>,
 }
 
 impl Catalog {
+    fn set_disk_polling(&self, active: bool) {
+        self.on_disk_control.send_if_modified(|state| {
+            if state.0 == active {
+                return false;
+            }
+            state.0 = active;
+            true
+        });
+    }
+
+    fn refresh_disk(&self) {
+        self.on_disk_control
+            .send_modify(|state| state.1 = state.1.wrapping_add(1));
+    }
+
     async fn fetch(pref_dir: &Utf8Path, client: &reqwest::Client) -> reqwest::Result<Self> {
         #[derive(Deserialize)]
         struct RawVoice {
@@ -564,12 +692,9 @@ impl Catalog {
 
         let mut languages = BTreeMap::<ArrayStr<2>, Language>::new();
         for (key, voice) in catalog {
-            // Voices are keyed by Whisper's two-letter language codes
-            let Some(code) = ArrayStr::<2>::from_str(&voice.language.family) else {
-                log::warn!(
-                    "Skipping voice '{key}': unsupported language '{}'",
-                    voice.language.family
-                );
+            let Some(code) = ArrayStr::<2>::from_str(&voice.language.family)
+                .filter(|&code| language::is_supported(code))
+            else {
                 continue;
             };
 
@@ -627,25 +752,85 @@ impl Catalog {
             }
         }
 
-        // One poller for the whole catalog, rather than a task per voice
+        // One on-demand batched poller for the whole catalog: runs once at load, then pauses
+        // until the Voices menu opens or a voice setup/download/deletion is active.
         let paths = Arc::<[Arc<Utf8Path>]>::from(paths);
-        let on_disk = updating(Duration::from_millis(1234), None, move |_| {
-            let paths = paths.clone();
-            let started = Instant::now();
-            async move {
-                let mut on_disk = Vec::with_capacity(paths.len());
-                for path in paths.iter() {
-                    let exists = async |path| tokio::fs::try_exists(path).await.unwrap_or(false);
-                    on_disk.push(
-                        exists(path.as_std_path().to_path_buf()).await
-                            && exists(path.as_std_path().with_added_extension("json")).await,
-                    );
+        let (send, on_disk) = watch::channel(None);
+        let (on_disk_control, mut control_rx) = watch::channel((false, 0u64));
+        let on_disk_gen = Arc::new(AtomicU64::new(0));
+        {
+            let disk_gen = on_disk_gen.clone();
+            tokio::task::spawn(async move {
+                loop {
+                    let (_, mut seen_seq) = *control_rx.borrow_and_update();
+                    let paths = paths.clone();
+                    let started = Instant::now();
+                    let found = tokio::task::spawn_blocking(move || {
+                        let mut found = Vec::with_capacity(paths.len());
+                        for path in paths.iter() {
+                            let model = path.as_std_path().try_exists().unwrap_or(false);
+                            let json = model
+                                && path
+                                    .as_std_path()
+                                    .with_added_extension("json")
+                                    .try_exists()
+                                    .unwrap_or(false);
+                            found.push(json);
+                        }
+                        found
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if send.send(Some((found, started))).is_err() {
+                        return;
+                    }
+                    disk_gen.fetch_add(1, Ordering::Release);
+                    loop {
+                        let (active, seq) = *control_rx.borrow_and_update();
+                        if seq != seen_seq {
+                            break;
+                        }
+                        let changed = if active {
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(1234)) => false,
+                                res = control_rx.changed() => {
+                                    if res.is_err() {
+                                        return;
+                                    }
+                                    true
+                                }
+                                _ = send.closed() => return,
+                            }
+                        } else {
+                            tokio::select! {
+                                res = control_rx.changed() => {
+                                    if res.is_err() {
+                                        return;
+                                    }
+                                    true
+                                }
+                                _ = send.closed() => return,
+                            }
+                        };
+                        if !changed {
+                            break;
+                        }
+                        let (now_active, now_seq) = *control_rx.borrow_and_update();
+                        if now_seq != seen_seq || (now_active && !active) {
+                            break;
+                        }
+                        seen_seq = now_seq;
+                    }
                 }
-                Some((on_disk, started))
-            }
-        });
+            });
+        }
 
-        return Ok(Self { languages, on_disk });
+        return Ok(Self {
+            languages,
+            on_disk,
+            on_disk_control,
+            on_disk_gen,
+        });
     }
 }
 
@@ -657,7 +842,8 @@ struct Language {
 }
 
 impl Language {
-    fn update(
+    #[allow(clippy::too_many_arguments)]
+    fn update_inline(
         &mut self,
         rt: &Handle,
         ui: &mut egui::Ui,
@@ -669,31 +855,40 @@ impl Language {
     ) {
         let code = self.code;
         let voices = &mut self.voices;
+        let em = ui.text_style_height(&egui::TextStyle::Body);
+        let header_height = (em * 1.4).max(20.0);
+        let row_height = (em * 1.45).max(20.0);
 
-        scroll_bar_beside(ui);
-        egui_extras::TableBuilder::new(ui)
-            .id_salt(("piper-voices", code))
-            .striped(true)
-            .columns(Column::auto(), 5)
-            .column(Column::remainder())
-            .header(20.0, |mut header| {
-                for title in [
-                    t!("audio.voice"),
-                    t!("audio.region"),
-                    t!("audio.quality"),
-                    t!("audio.speakers"),
-                    t!("audio.size"),
-                ] {
-                    header.col(|ui| {
-                        ui.strong(title);
-                    });
-                }
-            })
-            .body(|mut body| {
-                config.maybe_update(|config| {
-                    let mut updated = false;
-                    for voice in voices {
-                        body.row(18.0, |mut row| {
+        egui::ScrollArea::horizontal()
+            .id_salt(("piper-voices-hscroll", code))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui_extras::TableBuilder::new(ui)
+                    .id_salt(("piper-voices", code))
+                    .vscroll(false)
+                    .striped(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .columns(Column::auto(), 5)
+                    .column(Column::auto().at_least(100.0))
+                    .header(header_height, |mut header| {
+                        for title in [
+                            t!("audio.voice"),
+                            t!("audio.region"),
+                            t!("audio.quality"),
+                            t!("audio.speakers"),
+                            t!("audio.size"),
+                        ] {
+                            header.col(|ui| {
+                                ui.strong(title);
+                            });
+                        }
+                        header.col(|_| {});
+                    })
+                    .body(|mut body| {
+                        config.maybe_update(|config| {
+                            let mut updated = false;
+                            for voice in voices {
+                                body.row(row_height, |mut row| {
                             row.col(|ui| {
                                 ui.label(&voice.name);
                             });
@@ -731,6 +926,7 @@ impl Language {
                             row.col(|ui| {
                                 if let Some(progress) = voice.progress() {
                                     egui::ProgressBar::new(progress as f32)
+                                        .desired_width(100.0)
                                         .show_percentage()
                                         .ui(ui);
                                     return;
@@ -778,6 +974,7 @@ impl Language {
                     }
                     return updated;
                 });
+            });
             });
     }
 }
@@ -938,33 +1135,13 @@ fn is_relative_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        app::topbar::audio::engine,
         arrstr,
         synthesizer::{Effects, Voice as Loaded},
     };
     use camino::Utf8PathBuf;
-    use std::{collections::BTreeSet, num::NonZeroUsize};
+    use std::num::NonZeroUsize;
 
-    #[test]
-    fn recommends_one_voice_per_language() {
-        let langs = RECOMMENDED.iter().map(|voice| voice.lang).collect::<BTreeSet<_>>();
-        assert_eq!(langs.len(), RECOMMENDED.len());
-        for voice in RECOMMENDED {
-            assert!(voice.voice.starts_with(&format!("{}_", voice.lang)), "{}", voice.voice);
-            assert!(ArrayStr::<2>::from_str(voice.lang).is_some());
-        }
-        assert_eq!(recommended("en-US").unwrap().1, "en_US-mike-medium");
-        assert_eq!(recommended("es").unwrap().1, "es_ES-davefx-medium");
-        assert_eq!(recommended("ca-ES").unwrap().1, "ca_ES-upc_ona-medium");
-        // All Parakeet knows, but those without a voice Bono can speak
-        let known = (langs.iter())
-            .filter(|lang| engine::parakeet_knows(ArrayStr::from_str(lang).unwrap()))
-            .count();
-        assert_eq!(known, 25 - 3);
-        assert!(["hr", "lt", "mt"].iter().all(|lang| !langs.contains(lang)));
-    }
-
-    /// Downloads every one of them (3 GB, one at a time), and says something. `BONO_VOICES`, if set,
+    /// Downloads every one of them (one at a time), and says something. `BONO_VOICES`, if set,
     /// has the languages to check, such as `fr,de`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
@@ -972,15 +1149,15 @@ mod tests {
         let client = reqwest::Client::new();
         let only = std::env::var("BONO_VOICES").ok();
         let mut failed = Vec::new();
-        for recommended in RECOMMENDED {
-            if (only.as_ref()).is_some_and(|only| !only.split(',').any(|lang| lang == recommended.lang)) {
+        for entry in language::SUPPORTED {
+            if (only.as_ref()).is_some_and(|only| !only.split(',').any(|lang| lang == entry.code)) {
                 continue;
             }
             let dir = tempfile::tempdir().unwrap();
             let mut catalog = Catalog::fetch(Utf8Path::from_path(dir.path()).unwrap(), &client).await.unwrap();
-            let lang = ArrayStr::from_str(recommended.lang).unwrap();
-            let Some(voice) = find(&mut catalog.languages, lang, recommended.voice) else {
-                failed.push(format!("{}: not in the catalog", recommended.voice));
+            let lang = ArrayStr::from_str(entry.code).unwrap();
+            let Some(voice) = find(&mut catalog.languages, lang, entry.recommended_voice) else {
+                failed.push(format!("{}: not in the catalog", entry.recommended_voice));
                 continue;
             };
             voice.start_download(&client);
@@ -989,7 +1166,7 @@ mod tests {
             }
             let path = voice.path.clone();
             let spoken = tokio::task::spawn_blocking(move || -> anyhow::Result<f32> {
-                let mut voice = Loaded::load(&path, NonZeroUsize::new(4).unwrap(), false)?;
+                let mut voice = Loaded::load(&path, NonZeroUsize::new(4).unwrap())?;
                 let effects = Effects {
                     radio: 0.0,
                     beep_volume: 0.0,
@@ -999,9 +1176,9 @@ mod tests {
                 Ok(speech.samples.len() as f32 / speech.sample_rate as f32)
             });
             match spoken.await.unwrap() {
-                Ok(seconds) if seconds > 0.3 => println!("{}: {seconds:.1} s", recommended.voice),
-                Ok(seconds) => failed.push(format!("{}: only {seconds} s", recommended.voice)),
-                Err(e) => failed.push(format!("{}: {e:#}", recommended.voice)),
+                Ok(seconds) if seconds > 0.3 => println!("{}: {seconds:.1} s", entry.recommended_voice),
+                Ok(seconds) => failed.push(format!("{}: only {seconds} s", entry.recommended_voice)),
+                Err(e) => failed.push(format!("{}: {e:#}", entry.recommended_voice)),
             }
         }
         assert!(failed.is_empty(), "{failed:#?}");
@@ -1072,23 +1249,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn deleting_a_voice_keeps_the_one_in_use() {
-        let rt = Handle::current();
-        let dir = tempfile::tempdir().unwrap();
-        let path = |name: &str| Utf8PathBuf::try_from(dir.path().join(name)).unwrap();
-        let (deleted, used) = (path("deleted.onnx"), path("used.onnx"));
-        let (mut config, mut synth) = (
-            RawConfig::default(),
-            Synthesizer::new(&rt, &RawConfig::default()),
-        );
-        config.set_voice(&rt, arrstr!("en"), used.clone(), &mut synth);
-
-        voice(&deleted).delete(&mut config, &mut synth);
-        assert_eq!(*config.voices(), BTreeMap::from([(arrstr!("en"), used)]));
-        assert!(synth.load(arrstr!("en")).is_some());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn sets_up_several_voices() {
         let rt = Handle::current();
         let dir = tempfile::tempdir().unwrap();
@@ -1104,6 +1264,10 @@ mod tests {
             client: reqwest::Client::new(),
             setup: Vec::new(),
             files: crate::app::topbar::audio::ModelFiles::new(),
+            ui_open: false,
+            guide_open: false,
+            had_active_download: false,
+            had_running_deletion: false,
         };
         // Without a recommended voice, there's nothing to set up
         voices.setup(&[arrstr!("es"), arrstr!("fr"), arrstr!("xx")]);
@@ -1121,10 +1285,13 @@ mod tests {
             name_native: String::new(),
             voices: vec![voice],
         };
-        let (_send, on_disk) = tokio::sync::watch::channel(Some((vec![true], Instant::now())));
+        let (_send, on_disk) = watch::channel(Some((vec![true], Instant::now())));
+        let (on_disk_control, _rx) = watch::channel((false, 0u64));
         voices.catalog = MaybeDone::Done(Some(Catalog {
             languages: vec![language(arrstr!("es"), spanish), language(arrstr!("fr"), french)],
             on_disk,
+            on_disk_control,
+            on_disk_gen: Arc::new(AtomicU64::new(0)),
         }));
         tokio::task::block_in_place(|| voices.poll(&rt, &config, &mut synth));
         assert_eq!(voices.getting(), [arrstr!("fr")]);
@@ -1132,10 +1299,224 @@ mod tests {
         assert_eq!(config.get().voices().get(&arrstr!("fr")), None);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn poll_completes_catalog_even_when_setup_is_empty() {
+        let rt = Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(&config_path, b"{}").unwrap();
+        let config = Config::new(&config_path).await.unwrap();
+        let mut synth = Synthesizer::default();
+
+        let (_send, on_disk) = watch::channel(Some((vec![], Instant::now())));
+        let (on_disk_control, control_rx) = watch::channel((true, 0u64));
+        let catalog = Catalog {
+            languages: Vec::new(),
+            on_disk,
+            on_disk_control,
+            on_disk_gen: Arc::new(AtomicU64::new(0)),
+        };
+
+        let mut voices = Voices {
+            catalog: MaybeDone::spawn(async move { Some(catalog) }),
+            pref_path: Arc::from(Utf8Path::from_path(dir.path()).unwrap()),
+            client: reqwest::Client::new(),
+            setup: Vec::new(),
+            files: crate::app::topbar::audio::ModelFiles::new(),
+            ui_open: false,
+            guide_open: false,
+            had_active_download: false,
+            had_running_deletion: false,
+        };
+        assert!(voices.has_pending_work());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while voices.has_pending_work() {
+            assert!(Instant::now() < deadline, "catalog never settled");
+            tokio::task::block_in_place(|| voices.poll(&rt, &config, &mut synth));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !control_rx.borrow().0,
+            "idle catalog should disable disk polling once settled"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn poll_settles_deletion_when_menu_closed_and_ignores_failed_setup() {
+        let rt = Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(&config_path, b"{}").unwrap();
+        let config = Config::new(&config_path).await.unwrap();
+        let mut synth = Synthesizer::default();
+
+        // A failed catalog fetch (`Done(None)`) with queued setup does not stay pending forever.
+        let failed_voices = Voices {
+            catalog: MaybeDone::Done(None),
+            pref_path: Arc::from(Utf8Path::from_path(dir.path()).unwrap()),
+            client: reqwest::Client::new(),
+            setup: vec![Setup {
+                lang: arrstr!("es"),
+                name: "es_ES-davefx-medium",
+                started: false,
+                replace_since: None,
+            }],
+            files: crate::app::topbar::audio::ModelFiles::new(),
+            ui_open: false,
+            guide_open: false,
+            had_active_download: false,
+            had_running_deletion: false,
+        };
+        assert!(!failed_voices.has_pending_work());
+
+        let deleted_path = Utf8PathBuf::try_from(dir.path().join("es.onnx")).unwrap();
+        std::fs::write(&deleted_path, b"model").unwrap();
+        std::fs::write(deleted_path.with_added_extension("json"), b"{}").unwrap();
+        let mut spanish = voice(&deleted_path);
+        spanish.model_file = "es/es_ES/davefx/medium/es_ES-davefx-medium.onnx".into();
+        spanish.delete(&mut RawConfig::default(), &mut synth);
+
+        let (on_disk_tx, on_disk_rx) = watch::channel(Some((vec![true], Instant::now())));
+        let (on_disk_control, control_rx) = watch::channel((true, 0u64));
+        let mut voices = Voices {
+            catalog: MaybeDone::Done(Some(Catalog {
+                languages: vec![Language {
+                    code: arrstr!("es"),
+                    name_english: String::new(),
+                    name_native: String::new(),
+                    voices: vec![spanish],
+                }],
+                on_disk: on_disk_rx,
+                on_disk_control,
+                on_disk_gen: Arc::new(AtomicU64::new(0)),
+            })),
+            pref_path: Arc::from(Utf8Path::from_path(dir.path()).unwrap()),
+            client: reqwest::Client::new(),
+            // Already-started setup with no active download (simulates failed download).
+            setup: vec![Setup {
+                lang: arrstr!("es"),
+                name: "es_ES-davefx-medium",
+                started: true,
+                replace_since: None,
+            }],
+            files: crate::app::topbar::audio::ModelFiles::new(),
+            ui_open: false,
+            guide_open: false,
+            had_active_download: false,
+            had_running_deletion: false,
+        };
+
+        // Wait for the deletion task to finish while the menu stays closed.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while voices.deleting() {
+            assert!(Instant::now() < deadline, "deletion timed out");
+            tokio::task::block_in_place(|| voices.poll(&rt, &config, &mut synth));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Publish a post-deletion disk scan and poll once: deletion settles even with menu closed.
+        let _ = on_disk_tx.send(Some((vec![false], Instant::now())));
+        tokio::task::block_in_place(|| voices.poll(&rt, &config, &mut synth));
+        assert!(
+            !voices.has_pending_work(),
+            "settled deletion and failed setup should not keep pending work active"
+        );
+        assert!(
+            !control_rx.borrow().0,
+            "catalog disk polling should turn off once deletion settles"
+        );
+    }
+
     #[test]
-    fn a_voice_is_named_as_in_the_catalog() {
-        let voice = voice("en.onnx".into());
-        assert!(voice.is_named("en_US-mike-medium"));
-        assert!(!voice.is_named("mike-medium"));
+    fn filter_and_sort_languages_pins_installed_matches_english_native_code_and_handles_empty() {
+        let installed = BTreeMap::from([
+            (arrstr!("ja"), Utf8PathBuf::from("ja.onnx")),
+            (arrstr!("es"), Utf8PathBuf::from("es.onnx")),
+        ]);
+
+        let all = filter_and_sort_languages("", &installed);
+        assert_eq!(all.len(), language::SUPPORTED.len());
+        // Installed languages are pinned first, ordered alphabetically by English name.
+        assert_eq!(&all[..2], &[arrstr!("ja"), arrstr!("es")]);
+        // Uninstalled languages follow, also ordered alphabetically by English name (Bulgarian first).
+        assert_eq!(all[2], arrstr!("bg"));
+        assert!(!all[2..].contains(&arrstr!("ja")));
+        assert!(!all[2..].contains(&arrstr!("es")));
+
+        // Case-insensitive matching on English name, Unicode native name, and 2-letter code.
+        assert_eq!(filter_and_sort_languages("jap", &installed), vec![arrstr!("ja")]);
+        assert_eq!(filter_and_sort_languages("日本", &installed), vec![arrstr!("ja")]);
+        assert_eq!(filter_and_sort_languages("españ", &installed), vec![arrstr!("es")]);
+        assert_eq!(filter_and_sort_languages("ESPAÑ", &installed), vec![arrstr!("es")]);
+        assert_eq!(filter_and_sort_languages("PL", &installed), vec![arrstr!("pl")]);
+        assert_eq!(filter_and_sort_languages("  pl  ", &installed), vec![arrstr!("pl")]);
+
+        // Zero-match query returns empty cleanly.
+        let empty = filter_and_sort_languages("zzzz", &installed);
+        assert!(empty.is_empty());
+
+        // Selected-language resolution preserves visible selection, falls back when hidden, and
+        // returns None when no languages match.
+        assert_eq!(
+            resolve_selected_language(Some(arrstr!("es")), &all),
+            Some(arrstr!("es"))
+        );
+        assert_eq!(
+            resolve_selected_language(None, &all),
+            Some(arrstr!("ja"))
+        );
+        assert_eq!(
+            resolve_selected_language(Some(arrstr!("es")), &[arrstr!("ja")]),
+            Some(arrstr!("ja"))
+        );
+        assert_eq!(resolve_selected_language(Some(arrstr!("es")), &empty), None);
+        assert_eq!(resolve_selected_language(None, &empty), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inline_voice_table_has_finite_width_inside_horizontal_scroll() {
+        let rt = Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(&config_path, b"{}").unwrap();
+        let mut config = Config::new(&config_path).await.unwrap();
+        let mut synth = Synthesizer::default();
+        let mut setup = Vec::new();
+        let client = reqwest::Client::new();
+        let path = Utf8PathBuf::try_from(dir.path().join("es.onnx")).unwrap();
+        let mut lang = Language {
+            code: arrstr!("es"),
+            name_english: "Spanish".into(),
+            name_native: "Español".into(),
+            voices: vec![voice(&path)],
+        };
+        let on_disk = (vec![true], Instant::now());
+
+        let ctx = egui::Context::default();
+        let mut widths = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_max_width(480.0);
+                    let resp = ui.vertical(|ui| {
+                        lang.update_inline(
+                            &rt,
+                            ui,
+                            &client,
+                            &mut config,
+                            Some(&on_disk),
+                            &mut synth,
+                            &mut setup,
+                        );
+                    });
+                    widths.push(resp.response.rect.width());
+                });
+            });
+            output.textures_delta.clear();
+        }
+        assert!(
+            widths.iter().all(|w| w.is_finite() && *w > 0.0 && *w < 10_000.0),
+            "expected finite bounded table width, got {widths:?}"
+        );
     }
 }

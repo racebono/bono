@@ -1,0 +1,115 @@
+{
+  "name": "Motorland Aragón - Grand Prix",
+  "length": 5345.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0649,
+      "end": 0.0907,
+      "marker": 0.0778,
+      "number": 1
+    },
+    {
+      "start": 0.1001,
+      "end": 0.1278,
+      "marker": 0.1139,
+      "number": 2
+    },
+    {
+      "start": 0.1497,
+      "end": 0.1796,
+      "marker": 0.1647,
+      "number": 3
+    },
+    {
+      "start": 0.1946,
+      "end": 0.2245,
+      "marker": 0.2096,
+      "number": 4
+    },
+    {
+      "start": 0.2339,
+      "end": 0.2544,
+      "marker": 0.2442,
+      "number": 5
+    },
+    {
+      "start": 0.2582,
+      "end": 0.275,
+      "marker": 0.2666,
+      "number": 6
+    },
+    {
+      "start": 0.3012,
+      "end": 0.3274,
+      "marker": 0.3143,
+      "number": 7
+    },
+    {
+      "start": 0.3704,
+      "end": 0.3869,
+      "marker": 0.3787,
+      "number": 8
+    },
+    {
+      "start": 0.3891,
+      "end": 0.4071,
+      "marker": 0.3981,
+      "number": 9
+    },
+    {
+      "start": 0.4183,
+      "end": 0.4627,
+      "marker": 0.4405,
+      "number": 10
+    },
+    {
+      "start": 0.4941,
+      "end": 0.5199,
+      "marker": 0.507,
+      "number": 11
+    },
+    {
+      "start": 0.5551,
+      "end": 0.5774,
+      "marker": 0.5663,
+      "number": 12
+    },
+    {
+      "start": 0.583,
+      "end": 0.6051,
+      "marker": 0.594,
+      "number": 13
+    },
+    {
+      "start": 0.6273,
+      "end": 0.644,
+      "marker": 0.6357,
+      "number": 14
+    },
+    {
+      "start": 0.6477,
+      "end": 0.6625,
+      "marker": 0.6551,
+      "number": 15
+    },
+    {
+      "start": 0.879,
+      "end": 0.8956,
+      "marker": 0.8873,
+      "number": 16
+    },
+    {
+      "start": 0.9031,
+      "end": 0.9197,
+      "marker": 0.9114,
+      "number": 17
+    },
+    {
+      "start": 0.9289,
+      "end": 0.9605,
+      "marker": 0.9447,
+      "number": 18
+    }
+  ]
+}

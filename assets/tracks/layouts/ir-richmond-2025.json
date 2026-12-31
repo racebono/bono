@@ -1,0 +1,32 @@
+{
+  "name": "Richmond Raceway",
+  "country": "USA",
+  "length": 1154,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.205373,
+      "end": 0.313692,
+      "marker": 0.259532
+    },
+    {
+      "number": 2,
+      "start": 0.314558,
+      "end": 0.439341,
+      "marker": 0.37695
+    },
+    {
+      "number": 3,
+      "start": 0.672444,
+      "end": 0.788562,
+      "marker": 0.730503
+    },
+    {
+      "number": 4,
+      "start": 0.789428,
+      "end": 0.913345,
+      "marker": 0.851386
+    }
+  ]
+}

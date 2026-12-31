@@ -1,0 +1,148 @@
+{
+  "name": "Bahrain International Circuit",
+  "country": "BH",
+  "length": 5412,
+  "pitentry": 0.961,
+  "pitexit": 0.103,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Michael Schumacher",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.1286,
+      "marker": 0.1367,
+      "end": 0.145
+    },
+    {
+      "number": 2,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.145,
+      "marker": 0.1534,
+      "end": 0.1654
+    },
+    {
+      "number": 3,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.1654,
+      "marker": 0.1774,
+      "end": 0.1864
+    },
+    {
+      "number": 4,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.2716,
+      "marker": 0.2846,
+      "end": 0.2975
+    },
+    {
+      "number": 5,
+      "direction": 0,
+      "scale": 5,
+      "start": 0.3178,
+      "marker": 0.3307,
+      "end": 0.3391
+    },
+    {
+      "number": 6,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.3391,
+      "marker": 0.3474,
+      "end": 0.358
+    },
+    {
+      "number": 7,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.358,
+      "marker": 0.3686,
+      "end": 0.3816
+    },
+    {
+      "number": 8,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.4047,
+      "marker": 0.4176,
+      "end": 0.4305
+    },
+    {
+      "number": 9,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.473,
+      "marker": 0.486,
+      "end": 0.4952
+    },
+    {
+      "number": 10,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.4952,
+      "marker": 0.5044,
+      "end": 0.5174
+    },
+    {
+      "number": 11,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.6245,
+      "marker": 0.6375,
+      "end": 0.6717
+    },
+    {
+      "number": 12,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.6717,
+      "marker": 0.7058,
+      "end": 0.7188
+    },
+    {
+      "number": 13,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.7502,
+      "marker": 0.7631,
+      "end": 0.7761
+    },
+    {
+      "number": 14,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.898,
+      "marker": 0.9109,
+      "end": 0.9193
+    },
+    {
+      "number": 15,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.9193,
+      "marker": 0.9276,
+      "end": 0.9363
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9363,
+      "end": 0.1286
+    },
+    {
+      "name": "Inner Straight",
+      "start": 0.1864,
+      "end": 0.2716
+    },
+    {
+      "name": "Back Straight",
+      "start": 0.5174,
+      "end": 0.6245
+    }
+  ]
+}

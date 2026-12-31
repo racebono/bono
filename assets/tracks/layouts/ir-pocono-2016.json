@@ -1,0 +1,26 @@
+{
+  "name": "Pocono Raceway",
+  "country": "USA",
+  "length": 4032,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.177331,
+      "end": 0.327381,
+      "marker": 0.252356
+    },
+    {
+      "number": 2,
+      "start": 0.530754,
+      "end": 0.648562,
+      "marker": 0.589658
+    },
+    {
+      "number": 3,
+      "start": 0.751488,
+      "end": 0.913938,
+      "marker": 0.832713
+    }
+  ]
+}

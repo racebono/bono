@@ -1,0 +1,71 @@
+{
+  "name": "Brands Hatch Circuit - Grand Prix",
+  "country": "England",
+  "length": 3885,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Paddock Hill",
+      "start": 0.011583,
+      "end": 0.093951,
+      "marker": 0.052767
+    },
+    {
+      "number": 2,
+      "name": "Druids",
+      "start": 0.127413,
+      "end": 0.171171,
+      "marker": 0.149292
+    },
+    {
+      "number": 3,
+      "name": "Graham Hill Bend",
+      "start": 0.198198,
+      "end": 0.234234,
+      "marker": 0.216216
+    },
+    {
+      "number": 4,
+      "name": "Surtees",
+      "start": 0.276705,
+      "end": 0.343629,
+      "marker": 0.310167
+    },
+    {
+      "number": 5,
+      "name": "Hawthorns",
+      "start": 0.483912,
+      "end": 0.544402,
+      "marker": 0.514157
+    },
+    {
+      "number": 6,
+      "name": "Westfield",
+      "start": 0.576577,
+      "end": 0.612613,
+      "marker": 0.594595
+    },
+    {
+      "number": 7,
+      "name": "Sheen",
+      "start": 0.674389,
+      "end": 0.707851,
+      "marker": 0.69112
+    },
+    {
+      "number": 8,
+      "name": "Stirlings",
+      "start": 0.741313,
+      "end": 0.778636,
+      "marker": 0.759974
+    },
+    {
+      "number": 9,
+      "name": "Clearways",
+      "start": 0.853282,
+      "end": 0.920206,
+      "marker": 0.886744
+    }
+  ]
+}

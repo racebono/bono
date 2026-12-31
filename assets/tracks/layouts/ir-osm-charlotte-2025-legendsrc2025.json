@@ -1,0 +1,119 @@
+{
+  "name": "Charlotte Motor Speedway - Legends Road Course 2025",
+  "length": 1800.6,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9897,
+      "marker": 0.0008,
+      "end": 0.0285,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.036,
+      "marker": 0.0416,
+      "end": 0.0471,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.0776,
+      "marker": 0.0915,
+      "end": 0.1469,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.1525,
+      "marker": 0.1691,
+      "end": 0.1968,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2218,
+      "marker": 0.2273,
+      "end": 0.2523,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.28,
+      "marker": 0.2883,
+      "end": 0.2966,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.3077,
+      "marker": 0.3299,
+      "end": 0.377,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.3964,
+      "marker": 0.4436,
+      "end": 0.4546,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.4879,
+      "marker": 0.499,
+      "end": 0.5295,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.5378,
+      "marker": 0.5711,
+      "end": 0.5933,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.6016,
+      "marker": 0.6127,
+      "end": 0.6265,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 12,
+      "start": 0.6321,
+      "marker": 0.6542,
+      "end": 0.6736,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.7734,
+      "marker": 0.8289,
+      "end": 0.8622,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.8677,
+      "marker": 0.8816,
+      "end": 0.8926,
+      "direction": 0,
+      "scale": 1
+    }
+  ]
+}

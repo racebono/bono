@@ -1,0 +1,104 @@
+{
+  "name": "Circuit of the Americas - NASCAR West",
+  "country": "USA",
+  "length": 3777,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.074133,
+      "end": 0.116495,
+      "marker": 0.095314
+    },
+    {
+      "number": 2,
+      "start": 0.137675,
+      "end": 0.174742,
+      "marker": 0.156209
+    },
+    {
+      "number": 3,
+      "start": 0.219751,
+      "end": 0.240932,
+      "marker": 0.230342
+    },
+    {
+      "number": 4,
+      "start": 0.24358,
+      "end": 0.259465,
+      "marker": 0.251522
+    },
+    {
+      "number": 5,
+      "start": 0.262113,
+      "end": 0.288589,
+      "marker": 0.275351
+    },
+    {
+      "number": 6,
+      "start": 0.32036,
+      "end": 0.346836,
+      "marker": 0.333598
+    },
+    {
+      "number": 7,
+      "start": 0.362722,
+      "end": 0.410379,
+      "marker": 0.38655
+    },
+    {
+      "number": 8,
+      "start": 0.458035,
+      "end": 0.489807,
+      "marker": 0.473921
+    },
+    {
+      "number": 9,
+      "start": 0.513635,
+      "end": 0.537464,
+      "marker": 0.525549
+    },
+    {
+      "number": 10,
+      "start": 0.538787,
+      "end": 0.567911,
+      "marker": 0.553349
+    },
+    {
+      "number": 11,
+      "start": 0.583532,
+      "end": 0.617156,
+      "marker": 0.600344
+    },
+    {
+      "number": 12,
+      "start": 0.638073,
+      "end": 0.671168,
+      "marker": 0.65462
+    },
+    {
+      "number": 13,
+      "start": 0.671432,
+      "end": 0.715647,
+      "marker": 0.69354
+    },
+    {
+      "number": 14,
+      "start": 0.715912,
+      "end": 0.757215,
+      "marker": 0.736563
+    },
+    {
+      "number": 15,
+      "start": 0.783691,
+      "end": 0.819698,
+      "marker": 0.801694
+    },
+    {
+      "number": 16,
+      "start": 0.863119,
+      "end": 0.89489,
+      "marker": 0.879005
+    }
+  ]
+}

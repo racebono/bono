@@ -1,0 +1,124 @@
+{
+  "name": "Oulton Park Circuit - Intl w/out Hislop",
+  "length": 4270.3,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0479,
+      "marker": 0.0678,
+      "end": 0.0771,
+      "direction": 1,
+      "scale": 2,
+      "name": "Old Hall Corner"
+    },
+    {
+      "number": 2,
+      "start": 0.1355,
+      "marker": 0.1379,
+      "end": 0.1484,
+      "direction": 1,
+      "scale": 4,
+      "name": "Denton's"
+    },
+    {
+      "number": 3,
+      "start": 0.1612,
+      "marker": 0.1893,
+      "end": 0.2091,
+      "direction": 0,
+      "scale": 3,
+      "name": "Foster's"
+    },
+    {
+      "number": 4,
+      "start": 0.3108,
+      "marker": 0.3225,
+      "end": 0.3587,
+      "direction": 0,
+      "scale": 4,
+      "name": "Island Bend"
+    },
+    {
+      "number": 5,
+      "start": 0.3739,
+      "marker": 0.3891,
+      "end": 0.4101,
+      "direction": 1,
+      "scale": 2,
+      "name": "Shell Oils Corner"
+    },
+    {
+      "number": 6,
+      "start": 0.4393,
+      "marker": 0.451,
+      "end": 0.4592,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 7,
+      "start": 0.6309,
+      "marker": 0.6426,
+      "end": 0.6531,
+      "direction": 1,
+      "scale": 3,
+      "name": "Hislop's"
+    },
+    {
+      "number": 8,
+      "start": 0.6975,
+      "marker": 0.6999,
+      "end": 0.7081,
+      "direction": 0,
+      "scale": 4,
+      "name": "Clay Hill"
+    },
+    {
+      "number": 9,
+      "start": 0.7466,
+      "marker": 0.7525,
+      "end": 0.7595,
+      "direction": 0,
+      "scale": 4,
+      "name": "Water Tower"
+    },
+    {
+      "number": 10,
+      "start": 0.7828,
+      "marker": 0.7898,
+      "end": 0.7957,
+      "direction": 1,
+      "scale": 3,
+      "name": "Druids Corner"
+    },
+    {
+      "number": 11,
+      "start": 0.8015,
+      "marker": 0.8062,
+      "end": 0.8202,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 12,
+      "start": 0.9125,
+      "marker": 0.923,
+      "end": 0.9382,
+      "direction": 1,
+      "scale": 2,
+      "name": "Lodge Corner"
+    },
+    {
+      "number": 13,
+      "start": 0.9628,
+      "marker": 0.9709,
+      "end": 0.9803,
+      "direction": 0,
+      "scale": 5,
+      "name": "Deer Leap"
+    }
+  ],
+  "pitentry": 0.965,
+  "pitexit": 0.0935
+}

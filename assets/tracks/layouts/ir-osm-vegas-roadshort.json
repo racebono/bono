@@ -1,0 +1,47 @@
+{
+  "name": "Las Vegas Motor Speedway - Road Course Short",
+  "length": 1214.4,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.2837,
+      "marker": 0.3567,
+      "end": 0.385,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.4012,
+      "marker": 0.4296,
+      "end": 0.462,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.5309,
+      "marker": 0.5512,
+      "end": 0.5755,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.6363,
+      "marker": 0.6606,
+      "end": 0.685,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.7984,
+      "marker": 0.9079,
+      "end": 0.0133,
+      "direction": 0,
+      "scale": 2
+    }
+  ]
+}

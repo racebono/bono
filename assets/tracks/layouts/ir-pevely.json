@@ -1,0 +1,32 @@
+{
+  "name": "Federated Auto Parts Raceway at I-55",
+  "country": "USA",
+  "length": 440,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1,
+      "end": 0.25,
+      "marker": 0.175
+    },
+    {
+      "number": 2,
+      "start": 0.252273,
+      "end": 0.4,
+      "marker": 0.326136
+    },
+    {
+      "number": 3,
+      "start": 0.6,
+      "end": 0.75,
+      "marker": 0.675
+    },
+    {
+      "number": 4,
+      "start": 0.752273,
+      "end": 0.9,
+      "marker": 0.826136
+    }
+  ]
+}

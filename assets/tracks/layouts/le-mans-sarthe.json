@@ -1,0 +1,302 @@
+{
+  "name": "Circuit de la Sarthe",
+  "country": "FR",
+  "length": 13626,
+  "pitentry": 0.9809,
+  "pitexit": 0.0709,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Dunlop Curve",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.0444,
+      "marker": 0.0499,
+      "end": 0.0521
+    },
+    {
+      "number": 2,
+      "name": "Dunlop Chicane",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.0606,
+      "marker": 0.0624,
+      "end": 0.0643
+    },
+    {
+      "number": 3,
+      "name": "Dunlop Chicane",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.0654,
+      "marker": 0.0672,
+      "end": 0.0694
+    },
+    {
+      "number": 4,
+      "name": "La Chapelle",
+      "direction": 0,
+      "scale": 5,
+      "start": 0.0793,
+      "marker": 0.0823,
+      "end": 0.0841
+    },
+    {
+      "number": 5,
+      "name": "La Chapelle",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.0874,
+      "marker": 0.0914,
+      "end": 0.0988
+    },
+    {
+      "number": 6,
+      "name": "Forest Esses",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.1047,
+      "marker": 0.1069,
+      "end": 0.1138
+    },
+    {
+      "number": 7,
+      "name": "Forest Esses",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.1146,
+      "marker": 0.1186,
+      "end": 0.1208
+    },
+    {
+      "number": 8,
+      "name": "Tertre Rouge",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.1396,
+      "marker": 0.1414,
+      "end": 0.1436
+    },
+    {
+      "number": 9,
+      "name": "Daytona Chicane",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.2957,
+      "marker": 0.2986,
+      "end": 0.3001
+    },
+    {
+      "number": 10,
+      "name": "Daytona Chicane",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.3008,
+      "marker": 0.3045,
+      "end": 0.3067
+    },
+    {
+      "number": 11,
+      "name": "Daytona Chicane",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.31,
+      "marker": 0.3118,
+      "end": 0.3148
+    },
+    {
+      "number": 12,
+      "name": "Michelin Chicane",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.4407,
+      "marker": 0.4422,
+      "end": 0.4448
+    },
+    {
+      "number": 13,
+      "name": "Michelin Chicane",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.4455,
+      "marker": 0.4488,
+      "end": 0.4518
+    },
+    {
+      "number": 14,
+      "name": "Michelin Chicane",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.454,
+      "marker": 0.458,
+      "end": 0.4598
+    },
+    {
+      "number": 15,
+      "name": "Mulsanne Approach",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.5557,
+      "marker": 0.5594,
+      "end": 0.5605
+    },
+    {
+      "number": 16,
+      "name": "Mulsanne Corner",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.5671,
+      "marker": 0.5689,
+      "end": 0.5711
+    },
+    {
+      "number": 17,
+      "name": "Indianapolis",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.7063,
+      "marker": 0.7092,
+      "end": 0.7122
+    },
+    {
+      "number": 18,
+      "name": "Indianapolis",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.7203,
+      "marker": 0.7232,
+      "end": 0.7269
+    },
+    {
+      "number": 19,
+      "name": "Arnage",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.7445,
+      "marker": 0.7467,
+      "end": 0.7489
+    },
+    {
+      "number": 20,
+      "name": "Porsche Curves",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.8418,
+      "marker": 0.8433,
+      "end": 0.8543
+    },
+    {
+      "number": 21,
+      "name": "Virage du Pont",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.8613,
+      "marker": 0.8679,
+      "end": 0.8698
+    },
+    {
+      "number": 22,
+      "name": "Virage du Pont",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.8767,
+      "marker": 0.8804,
+      "end": 0.8848
+    },
+    {
+      "number": 23,
+      "name": "Virage du Karting",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.8878,
+      "marker": 0.8933,
+      "end": 0.9065
+    },
+    {
+      "number": 24,
+      "name": "Virage Corvette",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.9094,
+      "marker": 0.9153,
+      "end": 0.9179
+    },
+    {
+      "number": 25,
+      "name": "Maison Blanche",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.9296,
+      "marker": 0.9311,
+      "end": 0.9337
+    },
+    {
+      "number": 26,
+      "name": "Maison Blanche",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.9373,
+      "marker": 0.9399,
+      "end": 0.9417
+    },
+    {
+      "number": 27,
+      "name": "Ford Chicane",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.9719,
+      "marker": 0.9741,
+      "end": 0.9752
+    },
+    {
+      "number": 28,
+      "name": "Ford Chicane",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.9759,
+      "marker": 0.977,
+      "end": 0.9796
+    },
+    {
+      "number": 29,
+      "name": "Raccordement",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.9833,
+      "marker": 0.9851,
+      "end": 0.9862
+    },
+    {
+      "number": 30,
+      "name": "Raccordement",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.9866,
+      "marker": 0.9877,
+      "end": 0.9891
+    }
+  ],
+  "straight": [
+    {
+      "name": "Mulsanne Straight (Section 1)",
+      "start": 0.1436,
+      "end": 0.2957
+    },
+    {
+      "name": "Mulsanne Straight (Section 2)",
+      "start": 0.3148,
+      "end": 0.4407
+    },
+    {
+      "name": "Mulsanne Straight (Section 3)",
+      "start": 0.4598,
+      "end": 0.5557
+    },
+    {
+      "name": "Mulsanne to Indianapolis",
+      "start": 0.5711,
+      "end": 0.7063
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "name": "Millbridge Speedway",
+  "country": "USA",
+  "length": 205,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.097561,
+      "end": 0.243902,
+      "marker": 0.170732
+    },
+    {
+      "number": 2,
+      "start": 0.24878,
+      "end": 0.390244,
+      "marker": 0.319512
+    },
+    {
+      "number": 3,
+      "start": 0.585366,
+      "end": 0.731707,
+      "marker": 0.658537
+    },
+    {
+      "number": 4,
+      "start": 0.736585,
+      "end": 0.878049,
+      "marker": 0.807317
+    }
+  ]
+}

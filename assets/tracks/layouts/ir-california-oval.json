@@ -1,0 +1,32 @@
+{
+  "name": "Auto Club Speedway - Oval",
+  "country": "USA",
+  "length": 3223,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.147378,
+      "end": 0.259386,
+      "marker": 0.203382
+    },
+    {
+      "number": 2,
+      "start": 0.259696,
+      "end": 0.389699,
+      "marker": 0.324697
+    },
+    {
+      "number": 3,
+      "start": 0.616196,
+      "end": 0.746509,
+      "marker": 0.681353
+    },
+    {
+      "number": 4,
+      "start": 0.74682,
+      "end": 0.864722,
+      "marker": 0.805771
+    }
+  ]
+}

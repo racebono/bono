@@ -1,0 +1,106 @@
+{
+  "name": "Circuit de Spa-Francorchamps - Bike",
+  "country": "Belgium",
+  "length": 6910,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "La Source",
+      "start": 0.044876,
+      "end": 0.065648,
+      "marker": 0.055262
+    },
+    {
+      "number": 2,
+      "name": "Eau Rouge",
+      "start": 0.135499,
+      "end": 0.166425,
+      "marker": 0.150962
+    },
+    {
+      "number": 3,
+      "name": "Raidillon",
+      "start": 0.167149,
+      "end": 0.202667,
+      "marker": 0.184908
+    },
+    {
+      "number": 4,
+      "name": "Les Combes",
+      "start": 0.340408,
+      "end": 0.395357,
+      "marker": 0.367883
+    },
+    {
+      "number": 5,
+      "name": "Bruxelles",
+      "start": 0.422535,
+      "end": 0.455648,
+      "marker": 0.439091
+    },
+    {
+      "number": 6,
+      "name": "Jacky Ickx",
+      "start": 0.463653,
+      "end": 0.483702,
+      "marker": 0.473677
+    },
+    {
+      "number": 7,
+      "name": "Pouhon",
+      "start": 0.536399,
+      "end": 0.603996,
+      "marker": 0.570198
+    },
+    {
+      "number": 8,
+      "name": "Les Fagnes",
+      "start": 0.633593,
+      "end": 0.685185,
+      "marker": 0.659389
+    },
+    {
+      "number": 9,
+      "name": "Campus",
+      "start": 0.699245,
+      "end": 0.722077,
+      "marker": 0.710661
+    },
+    {
+      "number": 10,
+      "name": "Stavelot",
+      "start": 0.729658,
+      "end": 0.755804,
+      "marker": 0.742731
+    },
+    {
+      "number": 11,
+      "name": "Courbe Paul Frère",
+      "start": 0.766771,
+      "end": 0.802306,
+      "marker": 0.784539
+    },
+    {
+      "number": 12,
+      "name": "Blanchimont",
+      "start": 0.827465,
+      "end": 0.908579,
+      "marker": 0.868022
+    },
+    {
+      "number": 13,
+      "name": "Bus Stop",
+      "start": 0.959947,
+      "end": 0.987178,
+      "marker": 0.973563
+    }
+  ],
+  "straight": [
+    {
+      "name": "Kemmel Straight",
+      "start": 0.214782,
+      "end": 0.251794
+    }
+  ]
+}

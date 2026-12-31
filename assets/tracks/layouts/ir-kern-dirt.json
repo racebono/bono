@@ -1,0 +1,32 @@
+{
+  "name": "Kevin Harvick's Kern Raceway - Dirt Track",
+  "country": "USA",
+  "length": 459,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100218,
+      "end": 0.250545,
+      "marker": 0.175381
+    },
+    {
+      "number": 2,
+      "start": 0.252723,
+      "end": 0.400871,
+      "marker": 0.326797
+    },
+    {
+      "number": 3,
+      "start": 0.601307,
+      "end": 0.751634,
+      "marker": 0.676471
+    },
+    {
+      "number": 4,
+      "start": 0.753813,
+      "end": 0.901961,
+      "marker": 0.827887
+    }
+  ]
+}

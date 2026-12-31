@@ -1,0 +1,50 @@
+{
+  "name": "Watkins Glen International - Short Circuit",
+  "length": 3882.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.068,
+      "end": 0.1092,
+      "marker": 0.0886,
+      "number": 1
+    },
+    {
+      "start": 0.1525,
+      "end": 0.2087,
+      "marker": 0.1806,
+      "number": 2
+    },
+    {
+      "start": 0.2244,
+      "end": 0.2761,
+      "marker": 0.2502,
+      "number": 3
+    },
+    {
+      "start": 0.2834,
+      "end": 0.3462,
+      "marker": 0.3148,
+      "number": 4
+    },
+    {
+      "start": 0.5204,
+      "end": 0.6422,
+      "marker": 0.5813,
+      "number": 5,
+      "name": "The Loop"
+    },
+    {
+      "start": 0.7921,
+      "end": 0.848,
+      "marker": 0.82,
+      "number": 10
+    },
+    {
+      "start": 0.8784,
+      "end": 0.9294,
+      "marker": 0.9039,
+      "number": 11
+    }
+  ]
+}

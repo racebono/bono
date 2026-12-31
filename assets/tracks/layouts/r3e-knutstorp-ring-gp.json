@@ -1,0 +1,119 @@
+{
+  "name": "Knutstorp Ring - GP",
+  "length": 2070.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1476,
+      "marker": 0.1936,
+      "end": 0.2057,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.225,
+      "marker": 0.2347,
+      "end": 0.2444,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.2589,
+      "marker": 0.271,
+      "end": 0.2807,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.2855,
+      "marker": 0.3073,
+      "end": 0.3339,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 5,
+      "start": 0.3388,
+      "marker": 0.3872,
+      "end": 0.3968,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.4089,
+      "marker": 0.4283,
+      "end": 0.4404,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.484,
+      "marker": 0.5057,
+      "end": 0.5251,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.559,
+      "marker": 0.5832,
+      "end": 0.6074,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.6291,
+      "marker": 0.6437,
+      "end": 0.663,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.6945,
+      "marker": 0.709,
+      "end": 0.738,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.755,
+      "marker": 0.8082,
+      "end": 0.8276,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.8421,
+      "marker": 0.859,
+      "end": 0.8784,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.8832,
+      "marker": 0.9171,
+      "end": 0.9244,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 14,
+      "start": 0.98,
+      "marker": 0.9848,
+      "end": 0.9897,
+      "direction": 0,
+      "scale": 2
+    }
+  ]
+}

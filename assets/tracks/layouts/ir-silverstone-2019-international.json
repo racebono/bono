@@ -1,0 +1,61 @@
+{
+  "name": "Silverstone Circuit - International",
+  "country": "England",
+  "length": 2936,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Abbey",
+      "start": 0.107289,
+      "end": 0.18733,
+      "marker": 0.147309
+    },
+    {
+      "number": 2,
+      "name": "Farm",
+      "start": 0.194142,
+      "end": 0.252044,
+      "marker": 0.223093
+    },
+    {
+      "number": 3,
+      "start": 0.285082,
+      "end": 0.326975,
+      "marker": 0.306029
+    },
+    {
+      "number": 4,
+      "start": 0.327316,
+      "end": 0.371253,
+      "marker": 0.349285
+    },
+    {
+      "number": 5,
+      "start": 0.371594,
+      "end": 0.435967,
+      "marker": 0.403781
+    },
+    {
+      "number": 15,
+      "name": "Stowe",
+      "start": 0.681199,
+      "end": 0.771117,
+      "marker": 0.726158
+    },
+    {
+      "number": 16,
+      "name": "Vale",
+      "start": 0.865123,
+      "end": 0.895436,
+      "marker": 0.880279
+    },
+    {
+      "number": 17,
+      "name": "Club",
+      "start": 0.895777,
+      "end": 0.996253,
+      "marker": 0.946015
+    }
+  ]
+}

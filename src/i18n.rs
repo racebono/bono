@@ -1,4 +1,3 @@
-use phf::phf_map;
 use std::{
     mem::{MaybeUninit, transmute},
     ops::Deref,
@@ -56,9 +55,6 @@ impl Deref for Locale {
 }
 
 static CURRENT_LOCALE: AtomicU64 = AtomicU64::new(Locale::new("en-US").unwrap().to_bits());
-static LANGUAGE_FALLBACKS: phf::Map<&'static str, &'static str> = phf_map! {
-    "ca" => "es",
-};
 
 #[inline]
 pub fn locale() -> Locale {
@@ -133,11 +129,7 @@ fn t_impl(
         return entry;
     }
 
-    return t_impl(
-        values,
-        LANGUAGE_FALLBACKS.get(target_lang).copied().unwrap_or("en"),
-        target_country,
-    );
+    return t_impl(values, "en", target_country);
 }
 
 #[doc(hidden)]
@@ -176,22 +168,19 @@ mod tests {
 
     #[test]
     fn translates_into_every_locale() {
-        assert_eq!(locales!(), ["ca-ES", "en-GB", "en-US", "es-ES"]);
+        assert_eq!(locales!(), ["en-GB", "en-US", "es-ES"]);
         assert_eq!(t!("settings": "es"), "Ajustes");
         assert_eq!(t!("settings": "es-MX"), "Ajustes");
         assert_eq!(t!("settings": "en-US"), "Settings");
         // Not translated yet: English
         assert_eq!(t!("audio": "es"), "Audio");
         assert_eq!(t!("settings": "de"), "Settings");
-        assert_eq!(t!("settings": "ca"), "Configuració");
-        assert_eq!(t!("settings": "ca-ES"), "Configuració");
 
         for locale in locales!() {
             let name = t!("language_name": locale);
             assert!(!name.is_empty(), "{locale}");
         }
         assert_eq!(t!("language_name": "es-ES"), "Español (España)");
-        assert_eq!(t!("language_name": "ca-ES"), "Català (Espanya)");
     }
 
     #[test]

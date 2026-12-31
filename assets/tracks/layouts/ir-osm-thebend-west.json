@@ -1,0 +1,105 @@
+{
+  "name": "Shell V-Power Motorsport Park at The Bend - West Circuit",
+  "length": 3356.5,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1675,
+      "marker": 0.1763,
+      "end": 0.188,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1983,
+      "marker": 0.2159,
+      "end": 0.2247,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.2291,
+      "marker": 0.2497,
+      "end": 0.2761,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.3011,
+      "marker": 0.3055,
+      "end": 0.3232,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 5,
+      "start": 0.3584,
+      "marker": 0.3804,
+      "end": 0.401,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.4979,
+      "marker": 0.5053,
+      "end": 0.5126,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.5303,
+      "marker": 0.5494,
+      "end": 0.5538,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.5714,
+      "marker": 0.5817,
+      "end": 0.5993,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.6111,
+      "marker": 0.639,
+      "end": 0.6478,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.6522,
+      "marker": 0.683,
+      "end": 0.6918,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 11,
+      "start": 0.7741,
+      "marker": 0.7844,
+      "end": 0.7947,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.8549,
+      "marker": 0.8637,
+      "end": 0.8799,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.8943,
+  "pitexit": 0.1057
+}

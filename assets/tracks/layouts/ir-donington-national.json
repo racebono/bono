@@ -1,0 +1,71 @@
+{
+  "name": "Donington Park Racing Circuit - National",
+  "country": "England",
+  "length": 3161,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Redgate",
+      "start": 0.101234,
+      "end": 0.147105,
+      "marker": 0.12417
+    },
+    {
+      "number": 2,
+      "name": "Hollywood",
+      "start": 0.170832,
+      "end": 0.237267,
+      "marker": 0.204049
+    },
+    {
+      "number": 3,
+      "name": "The Craner Curves",
+      "start": 0.259412,
+      "end": 0.332173,
+      "marker": 0.295792
+    },
+    {
+      "number": 4,
+      "name": "The Old Hairpin",
+      "start": 0.347991,
+      "end": 0.384372,
+      "marker": 0.366182
+    },
+    {
+      "number": 5,
+      "name": "Starkey Bridge",
+      "start": 0.404935,
+      "end": 0.442898,
+      "marker": 0.423916
+    },
+    {
+      "number": 6,
+      "name": "Schwantz Curve",
+      "start": 0.474533,
+      "end": 0.518823,
+      "marker": 0.496678
+    },
+    {
+      "number": 7,
+      "name": "McLeans",
+      "start": 0.540968,
+      "end": 0.588421,
+      "marker": 0.564695
+    },
+    {
+      "number": 8,
+      "name": "Coppice",
+      "start": 0.632711,
+      "end": 0.685543,
+      "marker": 0.659127
+    },
+    {
+      "number": 9,
+      "name": "Roberts",
+      "start": 0.87156,
+      "end": 0.921227,
+      "marker": 0.896394
+    }
+  ]
+}

@@ -1,0 +1,176 @@
+{
+  "name": "Circuit Paul Ricard - Grand Prix - Short",
+  "length": 5171.4,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1044,
+      "marker": 0.1083,
+      "end": 0.1102,
+      "direction": 1,
+      "scale": 1,
+      "name": "Pinede"
+    },
+    {
+      "number": 2,
+      "start": 0.1112,
+      "marker": 0.1121,
+      "end": 0.1257,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.1334,
+      "marker": 0.1382,
+      "end": 0.1576,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.1808,
+      "marker": 0.1846,
+      "end": 0.1856,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.1866,
+      "marker": 0.1885,
+      "end": 0.1904,
+      "direction": 0,
+      "scale": 1,
+      "name": "S de la Verrerie"
+    },
+    {
+      "number": 6,
+      "start": 0.1991,
+      "marker": 0.202,
+      "end": 0.204,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.2088,
+      "marker": 0.2107,
+      "end": 0.2194,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.232,
+      "marker": 0.2494,
+      "end": 0.2533,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.2774,
+      "marker": 0.2803,
+      "end": 0.2823,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.2832,
+      "marker": 0.2842,
+      "end": 0.289,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.2919,
+      "marker": 0.2958,
+      "end": 0.3006,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.3016,
+      "marker": 0.3064,
+      "end": 0.317,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.318,
+      "marker": 0.3199,
+      "end": 0.3228,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 14,
+      "start": 0.6409,
+      "marker": 0.6447,
+      "end": 0.6486,
+      "direction": 1,
+      "scale": 2,
+      "name": "Courbe de Signes"
+    },
+    {
+      "number": 15,
+      "start": 0.6563,
+      "marker": 0.666,
+      "end": 0.6718,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 16,
+      "start": 0.7114,
+      "marker": 0.7646,
+      "end": 0.7772,
+      "direction": 1,
+      "scale": 2,
+      "name": "Double droite du Beausset"
+    },
+    {
+      "number": 17,
+      "start": 0.7984,
+      "marker": 0.8081,
+      "end": 0.8226,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 18,
+      "start": 0.8497,
+      "marker": 0.8729,
+      "end": 0.8854,
+      "direction": 1,
+      "scale": 5,
+      "name": "Courbe du Garlaban"
+    },
+    {
+      "number": 19,
+      "start": 0.8883,
+      "marker": 0.9183,
+      "end": 0.9231,
+      "direction": 0,
+      "scale": 2,
+      "name": "Virage du Lac"
+    },
+    {
+      "number": 20,
+      "start": 0.9318,
+      "marker": 0.9376,
+      "end": 0.9444,
+      "direction": 1,
+      "scale": 1,
+      "name": "Virage du Pont"
+    }
+  ],
+  "pitentry": 0.9072,
+  "pitexit": 0.0947
+}

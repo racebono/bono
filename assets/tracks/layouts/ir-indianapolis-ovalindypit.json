@@ -1,0 +1,32 @@
+{
+  "name": "Indianapolis Motor Speedway - Open Wheel Oval - 2009",
+  "country": "USA",
+  "length": 4045,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.061805,
+      "end": 0.173053,
+      "marker": 0.117429
+    },
+    {
+      "number": 2,
+      "start": 0.229913,
+      "end": 0.341162,
+      "marker": 0.285538
+    },
+    {
+      "number": 3,
+      "start": 0.568603,
+      "end": 0.679852,
+      "marker": 0.624227
+    },
+    {
+      "number": 4,
+      "start": 0.725834,
+      "end": 0.837083,
+      "marker": 0.781459
+    }
+  ]
+}

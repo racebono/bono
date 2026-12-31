@@ -1,0 +1,32 @@
+{
+  "name": "Iowa Speedway - Oval - 2011 - Oval - 2011",
+  "country": "USA",
+  "length": 1426,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.143759,
+      "end": 0.280505,
+      "marker": 0.212132
+    },
+    {
+      "number": 2,
+      "start": 0.281206,
+      "end": 0.406031,
+      "marker": 0.343619
+    },
+    {
+      "number": 3,
+      "start": 0.609397,
+      "end": 0.771388,
+      "marker": 0.690393
+    },
+    {
+      "number": 4,
+      "start": 0.77209,
+      "end": 0.907433,
+      "marker": 0.839762
+    }
+  ]
+}

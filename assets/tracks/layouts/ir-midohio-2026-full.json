@@ -1,0 +1,79 @@
+{
+  "name": "Mid-Ohio Sports Car Course - Full Course",
+  "country": "USA",
+  "length": 3537,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.059372,
+      "end": 0.132881,
+      "marker": 0.096127
+    },
+    {
+      "number": 2,
+      "name": "Keyhole",
+      "start": 0.230987,
+      "end": 0.305909,
+      "marker": 0.268448
+    },
+    {
+      "number": 3,
+      "start": 0.402884,
+      "end": 0.438224,
+      "marker": 0.420554
+    },
+    {
+      "number": 4,
+      "start": 0.531524,
+      "end": 0.575346,
+      "marker": 0.553435
+    },
+    {
+      "number": 5,
+      "name": "Madness",
+      "start": 0.575629,
+      "end": 0.616342,
+      "marker": 0.595985
+    },
+    {
+      "number": 6,
+      "name": "The Esses",
+      "start": 0.617755,
+      "end": 0.718123,
+      "marker": 0.667939
+    },
+    {
+      "number": 7,
+      "name": "Thunder Valley",
+      "start": 0.719536,
+      "end": 0.771841,
+      "marker": 0.745688
+    },
+    {
+      "number": 10,
+      "start": 0.814249,
+      "end": 0.845349,
+      "marker": 0.829799
+    },
+    {
+      "number": 11,
+      "start": 0.845632,
+      "end": 0.883517,
+      "marker": 0.864574
+    },
+    {
+      "number": 12,
+      "name": "The Carousel",
+      "start": 0.884931,
+      "end": 0.952785,
+      "marker": 0.918858
+    },
+    {
+      "number": 13,
+      "start": 0.953068,
+      "end": 0.984167,
+      "marker": 0.968617
+    }
+  ]
+}

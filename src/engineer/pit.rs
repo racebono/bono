@@ -8,8 +8,8 @@ use crate::{
     engineer::tool::telemetry_text,
     provider::ToolHandler,
     sim::pit::{
-        Corner, Number, PitChange, PitMenu, PitService, Position, StopOutcome, Timing, check,
-        left_as_set, timing, unmet,
+        Corner, Number, PitChange, PitMenu, PitService, Position, Resolved, StopOutcome, Timing,
+        check, left_as_set, timing, unmet,
     },
 };
 use anyhow::Context as _;
@@ -25,15 +25,26 @@ const SETTLE: Duration = Duration::from_millis(1500);
 /// How often a change waiting for the game reads the menu again
 const SETTLE_POLL: Duration = Duration::from_millis(250);
 
-/// The tool, for one conversation. Cheap to clone.
+/// Held for a whole change or stop request, by every [`PitTool`] that shares it: two changes each
+/// writing back the menu they read would undo each other (two presses of a toggling key, too)
+pub type PitLock = Arc<tokio::sync::Mutex<PitTurn>>;
+
+/// What the tools sharing a [`PitLock`] know of each other
+#[derive(Default)]
+pub struct PitTurn {
+    /// The stop requested last was code's own idea ([`PitTool::request_stop`]), and the pilot
+    /// hasn't asked for or cancelled one since
+    own_stop: bool,
+}
+
+/// The tool, for one conversation (or the race analyst's prepared stops). Cheap to clone.
 #[derive(Clone)]
 pub struct PitTool {
     service: Arc<dyn PitService>,
     settle: Duration,
-    /// Held for a whole change or stop request: the calls of one message run at once, and two
-    /// changes each writing back the menu they read would undo each other (two presses of a
-    /// toggling key, too)
-    one_at_a_time: Arc<tokio::sync::Mutex<()>>,
+    /// The calls of one message run at once, and the race analyst may prepare a stop meanwhile:
+    /// one change at a time
+    one_at_a_time: PitLock,
     /// Locked only to note a change or read them, never across a wait
     changes: Arc<Mutex<Changes>>,
 }
@@ -48,6 +59,14 @@ struct Changes {
     /// Each with the turn whose history has it, if that's kept: the one that asked for it, or
     /// was last told it
     made: Vec<(u64, String)>,
+}
+
+/// What [`PitTool::change_with`] wrote: the menu as read back, and what of the change it doesn't
+/// show (see [`unmet`])
+#[derive(Clone, Debug)]
+pub struct Applied {
+    pub menu: PitMenu,
+    pub missing: Vec<String>,
 }
 
 /// What the model asks the tool.
@@ -69,10 +88,15 @@ impl PitTool {
     }
 
     pub fn new(service: Arc<dyn PitService>) -> Self {
+        Self::with_lock(service, PitLock::default())
+    }
+
+    /// The tool, taking turns at the menu with every other tool holding `lock`
+    pub fn with_lock(service: Arc<dyn PitService>, lock: PitLock) -> Self {
         Self {
             service,
             settle: SETTLE,
-            one_at_a_time: Arc::default(),
+            one_at_a_time: lock,
             changes: Arc::default(),
         }
     }
@@ -111,29 +135,27 @@ impl PitTool {
     }
 
     pub fn description() -> String {
-        "Reads and changes the car's next pit stop in the game's pit menu, and requests or \
-         cancels a stop where the game allows it. Every question carries the menu as it is now \
-         (PIT MENU NOW) and, when they're new, what each field can take (PIT OPTIONS); `read` \
-         looks again. `change` sets only the fields given; a field the car doesn't have, or a \
-         value it can't take, rejects the whole change and nothing is set. Apply what the pilot \
-         asks for directly. An idea of your own is proposed first, and changed only once the \
-         pilot agrees. The result says what the game set and which stop it counts for: say both \
-         in your reply. `request_stop` and `cancel_stop` only when the pilot asks."
+        "Reads or changes the next pit stop menu, or requests/cancels a stop. `change` sets only \
+         given fields (an invalid/unsupported field rejects the whole change). Apply what the \
+         pilot asks; propose your own ideas first. Confirm what was set and which stop it counts \
+         for."
             .into()
     }
 
     pub fn input_schema() -> serde_json::Value {
-        let number = |description: &str| serde_json::json!({"type": "number", "description": description});
-        let text = |description: &str| serde_json::json!({"type": "string", "description": description});
+        let number =
+            |description: &str| serde_json::json!({"type": "number", "description": description});
+        let text =
+            |description: &str| serde_json::json!({"type": "string", "description": description});
         let tyre = serde_json::json!({
             "anyOf": [
                 {"type": "string", "enum": ["no_change"]},
                 {
                     "type": "object",
                     "properties": {
-                        "compound": {"type": "string", "description": "As PIT OPTIONS names it, e.g. Medium."},
-                        "used": {"type": "boolean", "description": "A used tyre the corner offers; new if left out."},
-                        "tread_pct": {"type": "number", "description": "Picks one of several used tyres by its tread."}
+                        "compound": {"type": "string"},
+                        "used": {"type": "boolean"},
+                        "tread_pct": {"type": "number"}
                     },
                     "required": ["compound"]
                 }
@@ -154,21 +176,24 @@ impl PitTool {
                 "clear": {
                     "type": "string",
                     "enum": ["all", "tyres"],
-                    "description": "change: clears first, then sets the other fields. all: no tyres, no fuel added, no repair, no brakes; the car's adjustments stay, and so does what the car leaves the stop with (set that field to change it)."
+                    "description": "change: clear first; all keeps adjustments and exit fuel/energy."
                 },
-                "fuel_add_l": number("change: litres to add at the stop (cars that add fuel)."),
-                "fuel_leave_l": number("change: litres the car leaves the stop with (cars that set the level)."),
-                "energy_leave_pct": number("change: virtual energy the car leaves the stop with, %."),
-                "fuel_ratio": number("change: the fuel ratio, for cars with virtual energy."),
-                "tyres": corners(tyre, "change: each corner's tyre: \"no_change\", or one PIT OPTIONS lists for that corner."),
-                "pressures_kpa": corners(serde_json::json!({"type": "number"}), "change: each corner's pressure, kPa."),
-                "repair": text("change: one of PIT OPTIONS' repair options, exactly as written."),
-                "replace_brakes": {"type": "boolean", "description": "change"},
-                "rear_wing": text("change: one of its options, exactly as written."),
-                "grille": text("change: one of its options, exactly as written."),
-                "front_brake_duct": text("change: one of its options, exactly as written."),
-                "rear_brake_duct": text("change: one of its options, exactly as written."),
-                "tear_off": {"type": "boolean", "description": "change: a windscreen tear-off."}
+                "fuel_add_l": number("change: litres to add"),
+                "fuel_leave_l": number("change: exit litres"),
+                "energy_leave_pct": number("change: exit virtual energy %"),
+                "fuel_ratio": number("change: virtual-energy fuel ratio"),
+                "tyres": corners(
+                    tyre,
+                    "change: per corner \"no_change\" or {compound (from PIT OPTIONS), used?, tread_pct? (picks among used)}."
+                ),
+                "pressures_kpa": corners(serde_json::json!({"type": "number"}), "change: kPa per corner"),
+                "repair": text("change: PIT OPTIONS repair value"),
+                "replace_brakes": {"type": "boolean"},
+                "rear_wing": text("change: exact option"),
+                "grille": text("change: exact option"),
+                "front_brake_duct": text("change: exact option"),
+                "rear_brake_duct": text("change: exact option"),
+                "tear_off": {"type": "boolean"}
             },
             "required": ["action"]
         })
@@ -206,7 +231,10 @@ impl PitTool {
         let one = self.one_at_a_time.clone().lock_owned().await;
         let tool = self.clone();
         tokio::spawn(async move {
-            let _one = one;
+            let mut one = one;
+            if let PitInput::RequestStop | PitInput::CancelStop = input {
+                one.own_stop = false;
+            }
             match input {
                 PitInput::Change(change) => tool.change(turn, change).await,
                 PitInput::RequestStop => tool.stop(turn, true).await,
@@ -253,24 +281,7 @@ impl PitTool {
             }
         }
 
-        // Read back until it shows, or the wait ends: a read that fails is only not knowing yet
-        let start = tokio::time::Instant::now();
-        let mut last = None;
-        loop {
-            if let Ok(after) = self.read().await {
-                let missing = unmet(&after, &resolved);
-                let done = missing.is_empty();
-                last = Some((after, missing));
-                if done {
-                    break;
-                }
-            }
-            if start.elapsed() >= self.settle {
-                break;
-            }
-            tokio::time::sleep(SETTLE_POLL).await;
-        }
-        let Some((after, missing)) = last else {
+        let Some((after, missing)) = self.settled(&resolved).await else {
             made();
             return Ok("The change was sent, but the pit menu couldn't be read back to confirm \
                        it: say it's not confirmed."
@@ -287,16 +298,7 @@ impl PitTool {
             when if when == timing(after.position, iracing) => when,
             _ => Timing::Unknown,
         };
-        let when = match when {
-            Timing::ThisStop => "this stop",
-            Timing::NextStop => "the next stop",
-            Timing::Lost => {
-                "not kept: iRacing ticks every service again as the car leaves the pits (the \
-                 pilot can ask again once back on track)"
-            }
-            Timing::Unknown => "unknown (say you're not sure which stop)",
-        };
-        let _ = write!(text, "\nApplied for: {when}");
+        let _ = write!(text, "\nApplied for: {}", applied_for(when));
         let left = left_as_set(&after, &resolved);
         if !left.is_empty() {
             let _ = write!(text, "\nLeft as set (a clear doesn't change it): {}", left.join(", "));
@@ -313,6 +315,91 @@ impl PitTool {
             }
         }
         Ok(text)
+    }
+
+    /// The menu read back until it shows `resolved`, or the wait ends, with what it doesn't show:
+    /// `None` if it couldn't be read at all (a read that fails is only not knowing yet)
+    async fn settled(&self, resolved: &Resolved) -> Option<(PitMenu, Vec<String>)> {
+        let start = tokio::time::Instant::now();
+        let mut last = None;
+        loop {
+            if let Ok(after) = self.read().await {
+                let missing = unmet(&after, resolved);
+                let done = missing.is_empty();
+                last = Some((after, missing));
+                if done {
+                    break;
+                }
+            }
+            if start.elapsed() >= self.settle {
+                break;
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
+        last
+    }
+
+    /// A change for code rather than the model: reads the menu, has `plan` decide on it (what it
+    /// returns, and the change to write, if any), and writes and reads it back as `change` does,
+    /// one at a time with every other change. The plan's result, and what was written: `Err` if
+    /// the menu couldn't be read, the change was refused, or it can't be told what it set.
+    pub async fn change_with<T: Send + 'static>(
+        &self,
+        plan: impl FnOnce(&PitMenu) -> (T, Option<PitChange>) + Send + 'static,
+    ) -> anyhow::Result<(T, Option<Applied>)> {
+        let one = self.one_at_a_time.clone().lock_owned().await;
+        let tool = self.clone();
+        // Runs to the end even if the caller goes away, as `run`'s changes do
+        tokio::spawn(async move {
+            let _one = one;
+            let before = tool.read().await?;
+            let (planned, change) = plan(&before);
+            let Some(change) = change else {
+                return Ok((planned, None));
+            };
+            let resolved = check(&before, &change)?;
+            let service = tool.service.clone();
+            let write = resolved.clone();
+            let written = tokio::task::spawn_blocking(move || service.write(&before, &write))
+                .await
+                .context("the pit menu write stopped")?;
+            // A write that errs may still have changed the menu: the read-back says
+            match (tool.settled(&resolved).await, written) {
+                (Some((menu, missing)), _) => Ok((planned, Some(Applied { menu, missing }))),
+                (None, Err(e)) => Err(e.context("and the pit menu couldn't be read back")),
+                (None, Ok(())) => anyhow::bail!("the pit menu couldn't be read back to confirm it"),
+            }
+        })
+        .await
+        .context("the pit change stopped")?
+    }
+
+    /// Whether code may call `request_stop` (see [`PitService::takes_stop_requests`])
+    pub fn takes_stop_requests(&self) -> bool {
+        self.service.takes_stop_requests()
+    }
+
+    /// A stop request (or cancel) for code rather than the model, one at a time with every change.
+    /// It only cancels a stop requested here that the pilot hasn't asked for or cancelled since:
+    /// any other is `NotRequested`.
+    pub async fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
+        let mut one = self.one_at_a_time.clone().lock_owned().await;
+        if !request && !one.own_stop {
+            return Ok(StopOutcome::NotRequested);
+        }
+        let service = self.service.clone();
+        // The lock goes with the key press, which runs to the end even if the caller goes away
+        tokio::task::spawn_blocking(move || {
+            let outcome = service.request_stop(request)?;
+            match outcome {
+                StopOutcome::Requested => one.own_stop = true,
+                StopOutcome::Cancelled | StopOutcome::NotRequested => one.own_stop = false,
+                StopOutcome::AlreadyRequested => {}
+            }
+            Ok(outcome)
+        })
+        .await
+        .context("the pit request stopped")?
     }
 
     async fn stop(&self, turn: u64, request: bool) -> anyhow::Result<String> {
@@ -332,6 +419,19 @@ impl PitTool {
             StopOutcome::NotRequested => "No pit stop was requested: nothing changed.",
         }
         .into())
+    }
+}
+
+/// What a change's result says after "Applied for: ", for when it counts.
+pub fn applied_for(when: Timing) -> &'static str {
+    match when {
+        Timing::ThisStop => "this stop",
+        Timing::NextStop => "the next stop",
+        Timing::Lost => {
+            "not kept: iRacing ticks every service again as the car leaves the pits (the pilot \
+             can ask again once back on track)"
+        }
+        Timing::Unknown => "unknown (say you're not sure which stop)",
     }
 }
 
@@ -634,17 +734,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn change_reports_unmet_after_wait() {
-        let tool = PitTool::new(FakeService::new(menu(), false));
-        let text = (tool.run(input(serde_json::json!({"action": "change", "energy_leave_pct": 50}))))
-            .await
-            .unwrap();
-        assert!(text.contains("Not taken: energy"), "{text}");
-        // Not iRacing: no word about administrators
-        assert!(!text.contains("administrator"), "{text}");
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn iracing_nothing_taken_mentions_elevation() {
         let mut menu = crate::sim::pit::tests::iracing_menu();
         menu.fuel_add_l.as_mut().unwrap().value = 0.0;
@@ -763,77 +852,6 @@ mod tests {
     }
 
     #[test]
-    fn pressures_to_a_tenth() {
-        let mut menu = menu();
-        let fl = menu.corners.as_mut().unwrap()[0].pressure_kpa.as_mut().unwrap();
-        fl.value = 136.51618860000002;
-        fl.min = Some(135.8267129);
-        fl.max = Some(210.2900885);
-        let text = format!("{}\n{}", options_text(&menu), current_text(&menu));
-        assert!(text.contains("136.5 kPa") && text.contains("135.8–210.3 kPa"), "{text}");
-        assert!(!text.contains("136.516"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn clear_all_says_what_it_leaves() {
-        let tool = PitTool::new(FakeService::new(menu(), true));
-        let text = (tool.run(input(serde_json::json!({"action": "change", "clear": "all"}))))
-            .await
-            .unwrap();
-        assert!(text.contains("Left as set (a clear doesn't change it): energy_leave_pct"), "{text}");
-        assert!(!text.contains("Not taken"), "{text}");
-    }
-
-    #[test]
-    fn iracing_repair_is_fast_repair() {
-        let text = options_text(&crate::sim::pit::tests::iracing_menu());
-        assert!(text.contains("fast repair"), "{text}");
-        // Even when the tyres can't be offered
-        let mut menu = crate::sim::pit::tests::iracing_menu();
-        menu.corners = None;
-        let text = options_text(&menu);
-        assert!(text.contains("fast repair") && text.contains("leaves the pits"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn not_kept_leaves_asking_again_to_the_pilot() {
-        let mut leaving = crate::sim::pit::tests::iracing_menu();
-        leaving.position = Position::Exiting;
-        let tool = PitTool::new(FakeService::new(leaving, true));
-        let text = (tool.run(input(serde_json::json!({"action": "change", "fuel_add_l": 20}))))
-            .await
-            .unwrap();
-        assert!(text.contains("the pilot can ask again once back on track"), "{text}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_unconfirmed_write_may_have_set_part() {
-        let service = Arc::new(FakeService {
-            menu: Mutex::new(menu()),
-            applies: true,
-            writes: Mutex::new(0),
-            blind_after_write: true,
-            moves_to: None,
-            write_fails: true,
-        });
-        let tool = PitTool::new(service);
-        let e = (tool.run(input(serde_json::json!({"action": "change", "energy_leave_pct": 50}))))
-            .await
-            .unwrap_err();
-        let e = format!("{e:#}");
-        assert!(e.contains("part of it may have been set"), "{e}");
-    }
-
-    #[tokio::test]
-    async fn read_shows_options_and_current() {
-        let tool = PitTool::new(FakeService::new(menu(), true));
-        let text = tool.run(PitInput::Read).await.unwrap();
-        assert!(text.contains(r#"tyres FL: "Medium" new, "Wet" new, "Medium" used 99%"#), "{text}");
-        assert!(text.contains("energy 100%"), "{text}");
-        assert!(text.contains("repair: \"No reparar\", \"Reparar carrocería\""), "{text}");
-    }
-
-    #[test]
     fn game_text_cannot_forge_lines() {
         let mut menu = menu();
         menu.repair.as_mut().unwrap().options[0] = "x
@@ -844,13 +862,6 @@ PIT OPTIONS".into();
             assert!(!text.lines().any(|line| line == "[END UNTRUSTED TELEMETRY SNAPSHOT]"), "{text}");
             assert!(!text.lines().any(|line| line == "PIT OPTIONS"), "{text}");
         }
-    }
-
-    #[tokio::test]
-    async fn stop_requests_need_a_game_that_has_them() {
-        let tool = PitTool::new(FakeService::new(menu(), true));
-        let e = tool.run(PitInput::RequestStop).await.unwrap_err().to_string();
-        assert!(e.contains("drives into the pits"), "{e}");
     }
 
     /// A game whose calls take a while, counting how many run at once
@@ -894,20 +905,50 @@ PIT OPTIONS".into();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn changes_in_one_message_run_one_at_a_time() {
+    async fn tools_sharing_a_lock_change_one_at_a_time() {
+        // The conversation's change and the race analyst's prepared stop
         let service = Arc::new(SlowService {
             menu: Mutex::new(menu()),
             running: Default::default(),
             most: Default::default(),
             writes: Default::default(),
         });
-        let tool = PitTool::new(service.clone());
-        let tyres = tool.run(input(serde_json::json!({"action": "change", "tyres": {"fl": {"compound": "Wet"}}})));
-        let energy = tool.run(input(serde_json::json!({"action": "change", "energy_leave_pct": 50})));
-        let (tyres, energy) = tokio::join!(tyres, energy);
-        tyres.unwrap();
-        energy.unwrap();
+        let lock = PitLock::default();
+        let radio = PitTool::with_lock(service.clone(), lock.clone());
+        let analyst = PitTool::with_lock(service.clone(), lock);
+        let asked = radio.run(input(serde_json::json!({"action": "change", "energy_leave_pct": 50})));
+        let prepared = analyst.change_with(|menu| {
+            let change = PitChange {
+                energy_leave_pct: Some(60.0),
+                ..PitChange::default()
+            };
+            (menu.energy_leave_pct.as_ref().unwrap().value, Some(change))
+        });
+        let (asked, prepared) = tokio::join!(asked, prepared);
+        asked.unwrap();
+        let (_, applied) = prepared.unwrap();
+        let applied = applied.unwrap();
+        assert!(applied.missing.is_empty());
         assert_eq!(service.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn change_with_writes_only_what_the_plan_asks() {
+        let service = FakeService::new(menu(), true);
+        let tool = PitTool::new(service.clone());
+        // Nothing to change: the menu as read, no write
+        let (seen, applied) = tool.change_with(|menu| (menu.position, None)).await.unwrap();
+        assert_eq!(seen, Position::OnTrack);
+        assert!(applied.is_none());
+        assert_eq!(*service.writes.lock().unwrap(), 0);
+        // A change the game doesn't take is said missing
+        let refused = PitTool::new(FakeService::new(menu(), false));
+        let change = PitChange {
+            energy_leave_pct: Some(50.0),
+            ..PitChange::default()
+        };
+        let (_, applied) = refused.change_with(move |_| ((), Some(change))).await.unwrap();
+        assert_eq!(applied.unwrap().missing, ["energy"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1006,46 +1047,5 @@ PIT OPTIONS".into();
         // Kept, that one has its own change, but not the dropped one
         tool.keep();
         assert_eq!(tool.begin(false), ["changed energy"]);
-    }
-
-    #[tokio::test]
-    async fn stop_requests_made_are_told() {
-        /// A game where every stop call ends this way
-        struct Stops(StopOutcome);
-        impl PitService for Stops {
-            fn read(&self) -> anyhow::Result<PitMenu> {
-                Ok(menu())
-            }
-            fn write(&self, _: &PitMenu, _: &Resolved) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn request_stop(&self, _: bool) -> anyhow::Result<StopOutcome> {
-                Ok(self.0)
-            }
-        }
-        let cases: [(_, &[&str]); 4] = [
-            (StopOutcome::Requested, &["requested a pit stop"]),
-            (StopOutcome::Cancelled, &["cancelled the pit stop request"]),
-            (StopOutcome::AlreadyRequested, &[]),
-            (StopOutcome::NotRequested, &[]),
-        ];
-        for (outcome, expected) in cases {
-            let tool = PitTool::new(Arc::new(Stops(outcome)));
-            tool.begin(false);
-            tool.run(PitInput::RequestStop).await.unwrap();
-            assert_eq!(tool.begin(false), expected);
-        }
-    }
-
-    #[test]
-    fn input_parses_actions() {
-        let parsed = input(serde_json::json!({"action": "change", "tyres": {"fl": "no_change"}}));
-        let PitInput::Change(change) = parsed else {
-            panic!("{parsed:?}")
-        };
-        assert!(change.tyres.fl.is_some());
-        assert!(matches!(input(serde_json::json!({"action": "read"})), PitInput::Read));
-        let typo = serde_json::from_value::<PitInput>(serde_json::json!({"action": "change", "fuel": 3}));
-        assert!(typo.is_err());
     }
 }

@@ -1,0 +1,91 @@
+{
+  "name": "Barber Motorsports Park - Full Course",
+  "country": "USA",
+  "length": 3660,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.021858,
+      "end": 0.060109,
+      "marker": 0.040984
+    },
+    {
+      "number": 2,
+      "name": "The Carousel",
+      "start": 0.07377,
+      "end": 0.150273,
+      "marker": 0.112022
+    },
+    {
+      "number": 3,
+      "start": 0.15847,
+      "end": 0.203552,
+      "marker": 0.181011
+    },
+    {
+      "number": 4,
+      "name": "The Hairpin",
+      "start": 0.26776,
+      "end": 0.315574,
+      "marker": 0.291667
+    },
+    {
+      "number": 5,
+      "start": 0.322404,
+      "end": 0.362022,
+      "marker": 0.342213
+    },
+    {
+      "number": 6,
+      "start": 0.42623,
+      "end": 0.462842,
+      "marker": 0.444536
+    },
+    {
+      "number": 7,
+      "name": "The Corkscrew",
+      "start": 0.463115,
+      "end": 0.513661,
+      "marker": 0.488388
+    },
+    {
+      "number": 8,
+      "name": "The Esses",
+      "start": 0.561475,
+      "end": 0.628415,
+      "marker": 0.594945
+    },
+    {
+      "number": 9,
+      "start": 0.696721,
+      "end": 0.730055,
+      "marker": 0.713388
+    },
+    {
+      "number": 10,
+      "name": "The Tunnel",
+      "start": 0.730328,
+      "end": 0.775956,
+      "marker": 0.753142
+    },
+    {
+      "number": 11,
+      "start": 0.784153,
+      "end": 0.821038,
+      "marker": 0.802596
+    },
+    {
+      "number": 12,
+      "start": 0.842896,
+      "end": 0.875683,
+      "marker": 0.85929
+    },
+    {
+      "number": 13,
+      "start": 0.881148,
+      "end": 0.930328,
+      "marker": 0.905738
+    }
+  ]
+}

@@ -1,0 +1,187 @@
+{
+  "name": "Silverstone Grand Prix Circuit",
+  "country": "GB",
+  "length": 5890,
+  "source": "Bono track catalog (MIT); geometry © bacinger/f1-circuits (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Abbey",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.0607,
+      "marker": 0.0667,
+      "end": 0.0795
+    },
+    {
+      "number": 2,
+      "name": "Farm",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.0931,
+      "marker": 0.1067,
+      "end": 0.1135
+    },
+    {
+      "number": 3,
+      "name": "Village",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.1407,
+      "marker": 0.1484,
+      "end": 0.156
+    },
+    {
+      "number": 4,
+      "name": "The Loop",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.1662,
+      "marker": 0.173,
+      "end": 0.1832
+    },
+    {
+      "number": 5,
+      "name": "Aintree",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.19,
+      "marker": 0.2079,
+      "end": 0.2139
+    },
+    {
+      "number": 6,
+      "name": "Brooklands",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.3168,
+      "marker": 0.3372,
+      "end": 0.3432
+    },
+    {
+      "number": 7,
+      "name": "Luffield",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.3517,
+      "marker": 0.3576,
+      "end": 0.3883
+    },
+    {
+      "number": 8,
+      "name": "Woodcote",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.4078,
+      "marker": 0.4206,
+      "end": 0.4419
+    },
+    {
+      "number": 9,
+      "name": "Copse",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.5078,
+      "marker": 0.5222,
+      "end": 0.5358
+    },
+    {
+      "number": 10,
+      "name": "Maggotts",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.6048,
+      "marker": 0.6107,
+      "end": 0.6175
+    },
+    {
+      "number": 11,
+      "name": "Maggotts",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.6226,
+      "marker": 0.6277,
+      "end": 0.6362
+    },
+    {
+      "number": 12,
+      "name": "Becketts",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.6473,
+      "marker": 0.6592,
+      "end": 0.6652
+    },
+    {
+      "number": 13,
+      "name": "Becketts",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.6703,
+      "marker": 0.6839,
+      "end": 0.6958
+    },
+    {
+      "number": 14,
+      "name": "Chapel",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.7034,
+      "marker": 0.7102,
+      "end": 0.7128
+    },
+    {
+      "number": 15,
+      "name": "Stowe",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.8404,
+      "marker": 0.8532,
+      "end": 0.8736
+    },
+    {
+      "number": 16,
+      "name": "Vale",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.9297,
+      "marker": 0.9348,
+      "end": 0.9399
+    },
+    {
+      "number": 17,
+      "name": "Club",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.9416,
+      "marker": 0.9527,
+      "end": 0.9637
+    },
+    {
+      "number": 18,
+      "name": "Club",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.9637,
+      "marker": 0.9748,
+      "end": 0.9859
+    }
+  ],
+  "straight": [
+    {
+      "name": "Hamilton Straight",
+      "start": 0.9859,
+      "end": 0.0607
+    },
+    {
+      "name": "Wellington Straight",
+      "start": 0.2139,
+      "end": 0.3168
+    },
+    {
+      "name": "Hangar Straight",
+      "start": 0.7128,
+      "end": 0.8404
+    }
+  ]
+}

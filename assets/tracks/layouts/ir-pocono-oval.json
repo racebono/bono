@@ -1,0 +1,26 @@
+{
+  "name": "[Legacy] Pocono Raceway - 2009 - Oval",
+  "country": "USA",
+  "length": 4030,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.177419,
+      "end": 0.327543,
+      "marker": 0.252481
+    },
+    {
+      "number": 2,
+      "start": 0.531017,
+      "end": 0.648883,
+      "marker": 0.58995
+    },
+    {
+      "number": 3,
+      "start": 0.751861,
+      "end": 0.914392,
+      "marker": 0.833127
+    }
+  ]
+}

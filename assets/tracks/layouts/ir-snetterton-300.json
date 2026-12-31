@@ -1,0 +1,92 @@
+{
+  "name": "Snetterton Circuit - 300",
+  "country": "England",
+  "length": 4735,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Riches",
+      "start": 0.053854,
+      "end": 0.117212,
+      "marker": 0.085533
+    },
+    {
+      "number": 2,
+      "name": "Wilson",
+      "start": 0.148891,
+      "end": 0.200634,
+      "marker": 0.174762
+    },
+    {
+      "number": 3,
+      "name": "Palmer",
+      "start": 0.216473,
+      "end": 0.263992,
+      "marker": 0.240232
+    },
+    {
+      "number": 4,
+      "name": "Agostini",
+      "start": 0.335797,
+      "end": 0.374868,
+      "marker": 0.355333
+    },
+    {
+      "number": 5,
+      "name": "Hamilton",
+      "start": 0.406547,
+      "end": 0.43717,
+      "marker": 0.421859
+    },
+    {
+      "number": 6,
+      "name": "Oggies",
+      "start": 0.458289,
+      "end": 0.495248,
+      "marker": 0.476769
+    },
+    {
+      "number": 7,
+      "name": "Williams",
+      "start": 0.505808,
+      "end": 0.545935,
+      "marker": 0.525871
+    },
+    {
+      "number": 8,
+      "name": "Brundle",
+      "start": 0.689546,
+      "end": 0.720169,
+      "marker": 0.704857
+    },
+    {
+      "number": 9,
+      "name": "Nelson",
+      "start": 0.721225,
+      "end": 0.7434,
+      "marker": 0.732313
+    },
+    {
+      "number": 10,
+      "name": "Bomb Hole",
+      "start": 0.757128,
+      "end": 0.797254,
+      "marker": 0.777191
+    },
+    {
+      "number": 11,
+      "name": "Coram",
+      "start": 0.807814,
+      "end": 0.876452,
+      "marker": 0.842133
+    },
+    {
+      "number": 12,
+      "name": "Murrays",
+      "start": 0.887012,
+      "end": 0.908131,
+      "marker": 0.897571
+    }
+  ]
+}

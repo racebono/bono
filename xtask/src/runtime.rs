@@ -31,7 +31,7 @@ mod tests {
             fs::create_dir_all(dir).unwrap();
         }
         for name in [
-            "DirectML.dll",
+            "SDL3.dll",
             "onnxruntime.dll",
             "BONO_LMU.DLL",
             "bono.exe",
@@ -40,27 +40,18 @@ mod tests {
         }
         fs::create_dir(release.join("directory.dll")).unwrap();
         copy_windows_runtimes(&release, &dist).await.unwrap();
-        for name in ["DirectML.dll", "onnxruntime.dll"] {
+        for name in ["SDL3.dll", "onnxruntime.dll"] {
             assert_eq!(fs::read_to_string(dist.join(name)).unwrap(), name);
         }
         assert_eq!(fs::read_dir(dist).unwrap().count(), 2);
     }
 }
 
-/// Runtime dependencies which the linker imports before Bono can select a backend.
-/// Never copy the Windows OS DLLs: only the redistributable CRT and Vulkan loader.
-pub(crate) fn copy_platform_runtimes(release: &Path, dist: &Path) -> anyhow::Result<()> {
+/// Runtime dependencies which the linker imports before Bono starts.
+/// Never copy Windows OS DLLs: only the redistributable Visual C++ CRT.
+pub(crate) fn copy_platform_runtimes(dist: &Path) -> anyhow::Result<()> {
     let redist = msvc_redist_dir()?;
-    let vulkan = std::env::var_os("VULKAN_SDK")
-        .map(std::path::PathBuf::from)
-        .map(|sdk| sdk.join("Bin/vulkan-1.dll"))
-        .filter(|dll| dll.is_file())
-        .or_else(|| std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .map(|root| root.join("System32/vulkan-1.dll"))
-            .filter(|dll| dll.is_file()))
-        .context("Missing x64 Vulkan loader: install the Vulkan runtime or provide VULKAN_SDK/Bin/vulkan-1.dll")?;
-    package_platform_runtimes(release, &redist, &vulkan, dist)
+    package_platform_runtimes(&redist, dist)
 }
 
 fn msvc_redist_dir() -> anyhow::Result<std::path::PathBuf> {
@@ -101,12 +92,7 @@ fn msvc_redist_dir() -> anyhow::Result<std::path::PathBuf> {
     Ok(vc.join("Redist/MSVC").join(version.trim()))
 }
 
-fn package_platform_runtimes(
-    release: &Path,
-    redist: &Path,
-    vulkan: &Path,
-    dist: &Path,
-) -> anyhow::Result<()> {
+fn package_platform_runtimes(redist: &Path, dist: &Path) -> anyhow::Result<()> {
     use std::fs;
     let crt = fs::read_dir(redist.join("x64"))
         .with_context(|| format!("Cannot read x64 CRT directory {}", redist.display()))?
@@ -135,17 +121,6 @@ fn package_platform_runtimes(
             crt.join(name).display()
         );
     }
-    let directml = release.join("DirectML.dll");
-    anyhow::ensure!(
-        directml.is_file(),
-        "Missing build runtime: {}",
-        directml.display()
-    );
-    anyhow::ensure!(
-        vulkan.is_file(),
-        "Missing Vulkan loader: {}",
-        vulkan.display()
-    );
     let installer = redist.join("vc_redist.x64.exe");
     anyhow::ensure!(
         installer.is_file(),
@@ -167,9 +142,6 @@ fn package_platform_runtimes(
             }
         }
     }
-    fs::copy(directml, dist.join("DirectML.dll"))?;
-    fs::copy(vulkan, dist.join("vulkan-1.dll"))
-        .with_context(|| format!("Cannot package Vulkan loader {}", vulkan.display()))?;
     fs::create_dir_all(dist.join("prerequisites"))?;
     fs::copy(installer, dist.join("prerequisites/vc_redist.x64.exe"))?;
     fs::write(
@@ -177,8 +149,7 @@ fn package_platform_runtimes(
         "Bono and its phonemizer include app-local x64 Visual C++ runtime DLLs.\r\n\
          Before using the Le Mans Ultimate plugin, run vc_redist.x64.exe here.\r\n\
          The plugin is loaded by the game, outside Bono's DLL search directory.\r\n\
-         Windows and compatible GPU drivers are still required; drivers are not bundled.\r\n\
-         Whisper and Piper models are downloaded through Bono's setup into user preferences.\r\n",
+         Speech-to-text and Piper voice models are downloaded through Bono's setup into user preferences.\r\n",
     )?;
     Ok(())
 }
@@ -191,11 +162,9 @@ mod platform_tests {
     #[test]
     fn packages_each_process_runtime_and_requires_complete_sources() {
         let temp = tempfile::tempdir().unwrap();
-        let release = temp.path().join("release");
         let redist = temp.path().join("redist");
         let crt = redist.join("x64/Microsoft.VC145.CRT");
         let dist = temp.path().join("dist");
-        fs::create_dir_all(&release).unwrap();
         fs::create_dir_all(&crt).unwrap();
         let dlls = [
             "msvcp140.dll",
@@ -208,57 +177,32 @@ mod platform_tests {
             fs::write(crt.join(name), name).unwrap();
         }
         fs::write(redist.join("vc_redist.x64.exe"), "installer").unwrap();
-        fs::write(release.join("DirectML.dll"), "directml").unwrap();
-        let vulkan = temp.path().join("vulkan-1.dll");
-        fs::write(&vulkan, "vulkan").unwrap();
-        package_platform_runtimes(&release, &redist, &vulkan, &dist).unwrap();
+        package_platform_runtimes(&redist, &dist).unwrap();
         for directory in [&dist, &dist.join("phonemizer")] {
             for name in dlls {
                 assert_eq!(fs::read_to_string(directory.join(name)).unwrap(), name);
             }
         }
         assert!(!dist.join("plugins").exists());
-        assert_eq!(
-            fs::read_to_string(dist.join("DirectML.dll")).unwrap(),
-            "directml"
-        );
-        assert_eq!(
-            fs::read_to_string(dist.join("vulkan-1.dll")).unwrap(),
-            "vulkan"
-        );
+        assert!(!dist.join("DirectML.dll").exists());
+        assert!(!dist.join("vulkan-1.dll").exists());
         assert!(dist.join("prerequisites/vc_redist.x64.exe").is_file());
         for name in dlls {
             fs::remove_file(crt.join(name)).unwrap();
             assert!(
-                package_platform_runtimes(&release, &redist, &vulkan, &dist)
+                package_platform_runtimes(&redist, &dist)
                     .unwrap_err()
                     .to_string()
                     .contains(name)
             );
             fs::write(crt.join(name), name).unwrap();
         }
-        fs::remove_file(&vulkan).unwrap();
-        assert!(
-            package_platform_runtimes(&release, &redist, &vulkan, &dist)
-                .unwrap_err()
-                .to_string()
-                .contains("Missing Vulkan loader")
-        );
-        fs::write(&vulkan, "vulkan").unwrap();
         fs::remove_file(redist.join("vc_redist.x64.exe")).unwrap();
         assert!(
-            package_platform_runtimes(&release, &redist, &vulkan, &dist)
+            package_platform_runtimes(&redist, &dist)
                 .unwrap_err()
                 .to_string()
                 .contains("vc_redist.x64.exe")
-        );
-        fs::write(redist.join("vc_redist.x64.exe"), "installer").unwrap();
-        fs::remove_file(release.join("DirectML.dll")).unwrap();
-        assert!(
-            package_platform_runtimes(&release, &redist, &vulkan, &dist)
-                .unwrap_err()
-                .to_string()
-                .contains("DirectML.dll")
         );
     }
 }
@@ -266,16 +210,11 @@ mod platform_tests {
 #[cfg(all(test, windows))]
 mod installed_runtime_tests {
     #[test]
-    #[ignore = "requires a Windows release build, Visual C++ redistributables and Vulkan runtime"]
+    #[ignore = "requires Visual C++ redistributables"]
     fn packages_installed_runtime_sources() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap();
         let dist = tempfile::tempdir().unwrap();
-        super::copy_platform_runtimes(&root.join("target/release"), dist.path()).unwrap();
+        super::copy_platform_runtimes(dist.path()).unwrap();
         for name in [
-            "DirectML.dll",
-            "vulkan-1.dll",
             "msvcp140.dll",
             "phonemizer/vcruntime140.dll",
             "prerequisites/vc_redist.x64.exe",

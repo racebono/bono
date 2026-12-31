@@ -1,13 +1,15 @@
 use crate::{
     app::{
         Subsystems,
+        settings::SettingsTab,
         topbar::{
             account::AccountTopbar, audio::AudioTopbar, engineer::EngineerTopbar,
-            provider::ProviderTopbar, settings::SettingsTopbar, simulators::SimulatorsTopbar,
-            spotter::SpotterTopbar, update::UpdateTopbar, volume::VolumeTopbar,
+            provider::ProviderTopbar, simulators::SimulatorsTopbar, spotter::SpotterTopbar,
+            update::UpdateTopbar,
         },
     },
     config::{Config, RawConfig, Setting},
+    recordings::RecordingsManager,
     sim::{ActiveSimulator, PitKeyStatus, Sim, key_name},
     synthesizer::Synthesizer,
 };
@@ -23,8 +25,8 @@ use tokio::runtime::Handle;
 
 pub(super) mod account;
 pub(super) mod audio;
-mod engineer;
-mod provider;
+pub(super) mod engineer;
+pub(super) mod provider;
 pub(super) mod settings;
 pub(super) mod simulators;
 mod spotter;
@@ -33,16 +35,54 @@ pub(super) mod volume;
 
 pub struct Topbar {
     pub account: AccountTopbar,
-    pub settings: SettingsTopbar,
     pub audio: AudioTopbar,
-    volume: VolumeTopbar,
     pub provider: ProviderTopbar,
-    engineer: EngineerTopbar,
+    pub engineer: EngineerTopbar,
     spotter: SpotterTopbar,
-    simulators: SimulatorsTopbar,
+    pub simulators: SimulatorsTopbar,
     pub update: UpdateTopbar,
     /// "Clear data" was clicked: asking before clearing
     confirm_clear: bool,
+}
+
+/// Rolled-up attention badges for the 4 left-hand topbar items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopbarBadges {
+    pub audio_setup: bool,
+    pub simulators_setup: bool,
+    pub settings_setup: bool,
+    pub update_ready: bool,
+}
+
+/// Computes the 4-item topbar badges: `Audio` reflects audio devices only, `Simulators` reflects
+/// simulator plugins only, and `Settings` rolls up `General`, `Speech & Voices`, `Provider`, and
+/// `Updates` without letting one icon mask another.
+pub fn compute_badges(
+    talk_button_missing: bool,
+    recordings_root_unavailable: bool,
+    audio_devices_setup: bool,
+    speech_setup: bool,
+    provider_setup: bool,
+    simulators_setup: bool,
+    update_ready: bool,
+) -> TopbarBadges {
+    TopbarBadges {
+        audio_setup: audio_devices_setup,
+        simulators_setup,
+        settings_setup: talk_button_missing
+            || recordings_root_unavailable
+            || speech_setup
+            || provider_setup,
+        update_ready,
+    }
+}
+
+/// Actions requested by top-bar clicks that open app-level modals.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopbarAction {
+    pub toggle_settings: bool,
+    pub open_settings_tab: Option<SettingsTab>,
+    pub open_recordings: bool,
 }
 
 impl Topbar {
@@ -55,8 +95,6 @@ impl Topbar {
     ) -> Self {
         Self {
             account: AccountTopbar::default(),
-            settings: SettingsTopbar::default(),
-            volume: VolumeTopbar,
             provider: ProviderTopbar::new(client, account),
             engineer: EngineerTopbar,
             spotter: SpotterTopbar,
@@ -74,7 +112,32 @@ impl Topbar {
         return false;
     }
 
-    /// Returns whether the setup guide was asked for.
+    /// Pauses menu-open polling when the window becomes hidden.
+    pub fn window_hidden(&mut self) {
+        self.simulators.window_hidden();
+        self.audio.window_hidden();
+    }
+
+    /// Polls non-UI background topbar tasks (audio devices, STT model loading, voice setup,
+    /// account operations, and app updates). Called every background tick regardless of whether
+    /// the window is visible or repainted.
+    pub fn poll(
+        &mut self,
+        rt: &Handle,
+        ss: &Subsystems,
+        config: &Config,
+        synth: &mut Synthesizer,
+        simulators: &mut ActiveSimulator,
+    ) {
+        self.audio.poll(rt, config, synth);
+        self.account.poll(rt);
+        self.update.poll(rt, ss);
+        self.simulators.poll(rt, simulators);
+        self.provider.poll(rt);
+    }
+
+    /// Draws the top bar and returns any modal actions requested by user clicks.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         rt: &Handle,
@@ -83,54 +146,37 @@ impl Topbar {
         config: &mut Config,
         synth: &mut Synthesizer,
         simulators: &mut ActiveSimulator,
-        account: Option<&crate::account::Account>,
-    ) -> bool {
-        self.audio.poll(rt, config, synth);
-        self.account.poll(rt);
-        self.update.poll(rt, ss);
+        recordings: Option<&RecordingsManager>,
+    ) -> TopbarAction {
+        let badges = compute_badges(
+            config.get().talk_button().is_none(),
+            recordings.is_some_and(RecordingsManager::is_root_unavailable),
+            self.audio.devices_need_setup(),
+            self.audio.speech_needs_setup(config, synth),
+            self.provider.needs_setup(rt, config),
+            self.simulators.needs_setup(),
+            self.update.ready(),
+        );
 
-        // Every menu with something in it that isn't set up yet
-        let settings_setup = config.get().talk_button().is_none();
-        let audio_setup = self.audio.needs_setup(config, synth);
-        let provider_setup = self.provider.needs_setup(rt, config);
-        let simulators_setup = self.simulators.needs_setup(rt, simulators);
-
-        let mut guide = false;
+        let mut action = TopbarAction::default();
         egui::Panel::top("tobpar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                let (_, settings) = MenuButton::new(setup_label(settings_setup, t!("settings")))
-                    .config(
-                        MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
-                    )
-                    .ui(ui, |ui| self.settings.update(rt, ss, ui, config));
-                guide = settings.as_ref().is_some_and(|settings| settings.inner);
-                if settings.is_none() {
-                    self.settings.closed();
+                let (_, audio_menu) =
+                    MenuButton::new(setup_label(badges.audio_setup, t!("audio")))
+                        .config(
+                            MenuConfig::new()
+                                .close_behavior(PopupCloseBehavior::CloseOnClickOutside),
+                        )
+                        .ui(ui, |ui| {
+                            self.audio.update_dropdown(rt, ss, ui, config, synth)
+                        });
+                if let Some(inner) = audio_menu {
+                    if inner.inner {
+                        action.open_settings_tab = Some(SettingsTab::SpeechAndVoices);
+                    }
+                } else {
+                    self.audio.closed();
                 }
-
-                MenuButton::new(setup_label(audio_setup, t!("audio")))
-                    .config(
-                        MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
-                    )
-                    .ui(ui, |ui| self.audio.update(rt, ss, ui, config, synth));
-
-                MenuButton::new(t!("volume"))
-                    .config(
-                        MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
-                    )
-                    .ui(ui, |ui| self.volume.update(ui, config));
-
-                MenuButton::new(setup_label(provider_setup, t!("provider")))
-                    .config(
-                        MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
-                    )
-                    .ui(ui, |ui| self.provider.update(rt, ui, config));
-
-                MenuButton::new(t!("engineer"))
-                    .config(
-                        MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
-                    )
-                    .ui(ui, |ui| self.engineer.update(ui, config));
 
                 MenuButton::new(t!("spotter"))
                     .config(
@@ -138,29 +184,27 @@ impl Topbar {
                     )
                     .ui(ui, |ui| self.spotter.update(ui, config));
 
-                let (_, sims) = MenuButton::new(setup_label(simulators_setup, t!("simulators")))
-                    .config(
-                        MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
-                    )
-                    .ui(ui, |ui| self.simulators.update(rt, ui, simulators));
+                let (_, sims) =
+                    MenuButton::new(setup_label(badges.simulators_setup, t!("simulators")))
+                        .config(
+                            MenuConfig::new()
+                                .close_behavior(PopupCloseBehavior::CloseOnClickOutside),
+                        )
+                        .ui(ui, |ui| self.simulators.update(rt, ui, simulators, config));
                 if sims.is_none() {
                     self.simulators.closed();
                 }
 
-                MenuButton::new(t!("account"))
-                    .config(
-                        MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
-                    )
-                    .ui(ui, |ui| self.account.update(ui, account));
-
-                let label = self.update.label();
-                let (update, _) = MenuButton::new(label)
-                    .config(
-                        MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
-                    )
-                    .ui(ui, |ui| self.update.update(ui));
-                if self.update.ready() {
-                    update.on_hover_text(t!("update.ready_hover"));
+                let mut settings_btn = ui.button(settings_label(
+                    badges.settings_setup,
+                    badges.update_ready,
+                    t!("settings"),
+                ));
+                if badges.update_ready {
+                    settings_btn = settings_btn.on_hover_text(t!("update.ready_hover"));
+                }
+                if settings_btn.clicked() {
+                    action.toggle_settings = true;
                 }
 
                 let simulator = simulators.current();
@@ -177,9 +221,46 @@ impl Topbar {
                         self.confirm_clear = true;
                     }
 
-                    ui.label(
-                        simulator.map_or(t!("topbar.no_simulator"), |simulator| simulator.name()),
-                    );
+                    if simulator.is_none()
+                        && let Some(snap) =
+                            recordings.and_then(RecordingsManager::finalization_progress)
+                    {
+                        let frac = snap.overall_fraction();
+                        let pct = (frac * 100.0).round() as u32;
+                        let total = snap.files_total.max(1);
+                        let current = (snap.files_done + 1).min(total);
+                        let label = if total > 1 {
+                            t!(
+                                "recordings.optimizing_many",
+                                done = current,
+                                total = total,
+                                percent = pct
+                            )
+                        } else {
+                            t!("recordings.optimizing_one", percent = pct)
+                        };
+                        let bar = egui::ProgressBar::new(frac)
+                            .desired_width(160.0)
+                            .text(label)
+                            .animate(snap.chunks_total == 0);
+                        let resp = ui
+                            .add(bar)
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(t!(
+                                "recordings.optimizing_hover",
+                                done = current,
+                                total = total
+                            ));
+                        if resp.clicked() {
+                            action.open_recordings = true;
+                        }
+                    } else {
+                        ui.label(
+                            simulator
+                                .map_or(t!("topbar.no_simulator"), |simulator| simulator.name()),
+                        );
+                    }
                     if simulator.is_some_and(|simulator| simulator.plugin_outdated()) {
                         ui.colored_label(ui.visuals().warn_fg_color, t!("topbar.plugin_outdated"))
                             .on_hover_text(t!("topbar.plugin_outdated_hover"));
@@ -215,18 +296,42 @@ impl Topbar {
                 None => self.confirm_clear = false,
             }
         }
-        guide
+        action
     }
 }
 
 /// The warning sign's color
-const SETUP_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 190, 0);
+pub(super) const SETUP_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 190, 0);
+
+/// Muted section heading used inside topbar dropdowns and Settings tabs.
+pub(super) fn section_header(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).small().strong().weak());
+}
 
 /// `text`, after a yellow warning sign when what it names isn't set up yet (for a menu, something
 /// in it).
 pub(super) fn setup_label<'a>(missing: bool, text: impl IntoAtoms<'a>) -> Atoms<'a> {
     let mut atoms = text.into_atoms();
     if missing {
+        atoms.push_left(egui::RichText::new(egui_phosphor::bold::WARNING).color(SETUP_COLOR));
+    }
+    atoms
+}
+
+/// `text`, preceded by a yellow warning icon when `setup` is true and/or a green update icon
+/// when `update_ready` is true (both icons stay visible simultaneously without masking each other).
+pub(super) fn settings_label<'a>(
+    setup: bool,
+    update_ready: bool,
+    text: impl IntoAtoms<'a>,
+) -> Atoms<'a> {
+    let mut atoms = text.into_atoms();
+    if update_ready {
+        atoms.push_left(
+            egui::RichText::new(egui_phosphor::bold::ARROW_CIRCLE_UP).color(update::READY_COLOR),
+        );
+    }
+    if setup {
         atoms.push_left(egui::RichText::new(egui_phosphor::bold::WARNING).color(SETUP_COLOR));
     }
     atoms
@@ -279,6 +384,58 @@ where
         });
         let changed = *value != before;
         let mut button = menu.response;
+        if changed {
+            button.mark_changed();
+        }
+        response = Some(button);
+        changed
+    });
+    response.unwrap()
+}
+
+/// A `ComboBox` picking one of `options` for use inside modal windows (outside topbar menus),
+/// with `other` naming a value that isn't one of them (set in the config file). Returns the
+/// combo box's button response, marked changed if the pick did.
+pub(super) fn combo<T, S>(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    current: T,
+    setting: &mut Setting<T>,
+    options: impl IntoIterator<Item = (T, S)>,
+    other: impl FnOnce(&T) -> String,
+) -> egui::Response
+where
+    T: Clone + PartialEq,
+    S: Into<String>,
+{
+    let options = options
+        .into_iter()
+        .map(|(value, text)| (value, text.into()))
+        .collect::<Vec<(T, String)>>();
+    let text = match options.iter().find(|(value, _)| *value == current) {
+        Some((_, text)) => text.clone(),
+        None => other(&current),
+    };
+
+    let mut response = None;
+    setting.edit(current, |value| {
+        let before = value.clone();
+        let combo = ui
+            .horizontal(|ui| {
+                ui.label(format!("{label}:"));
+                egui::ComboBox::from_id_salt(id)
+                    .selected_text(&text)
+                    .show_ui(ui, |ui| {
+                        for (option, text) in options {
+                            ui.selectable_value(value, option, text);
+                        }
+                    })
+                    .response
+            })
+            .inner;
+        let changed = *value != before;
+        let mut button = combo;
         if changed {
             button.mark_changed();
         }

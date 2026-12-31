@@ -1,0 +1,138 @@
+{
+  "name": "Virginia International Raceway - Grand Course",
+  "country": "USA",
+  "length": 6569,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Horseshoe",
+      "start": 0.051758,
+      "end": 0.077637,
+      "marker": 0.064698
+    },
+    {
+      "number": 2,
+      "name": "NASCAR Bend",
+      "start": 0.120262,
+      "end": 0.138225,
+      "marker": 0.129243
+    },
+    {
+      "number": 3,
+      "name": "Left Hook",
+      "start": 0.149186,
+      "end": 0.165322,
+      "marker": 0.157254
+    },
+    {
+      "number": 4,
+      "start": 0.168975,
+      "end": 0.181002,
+      "marker": 0.174989
+    },
+    {
+      "number": 5,
+      "start": 0.181154,
+      "end": 0.196377,
+      "marker": 0.188765
+    },
+    {
+      "number": 6,
+      "name": "Snake",
+      "start": 0.196529,
+      "end": 0.220734,
+      "marker": 0.208631
+    },
+    {
+      "number": 7,
+      "start": 0.281626,
+      "end": 0.292282,
+      "marker": 0.286954
+    },
+    {
+      "number": 8,
+      "start": 0.293043,
+      "end": 0.316639,
+      "marker": 0.304841
+    },
+    {
+      "number": 9,
+      "start": 0.318161,
+      "end": 0.345106,
+      "marker": 0.331633
+    },
+    {
+      "number": 10,
+      "name": "South Bend",
+      "start": 0.350129,
+      "end": 0.378292,
+      "marker": 0.364211
+    },
+    {
+      "number": 11,
+      "name": "Oak Tree",
+      "start": 0.400974,
+      "end": 0.43416,
+      "marker": 0.417567
+    },
+    {
+      "number": 12,
+      "name": "The Bitch",
+      "start": 0.563252,
+      "end": 0.585173,
+      "marker": 0.574212
+    },
+    {
+      "number": 13,
+      "start": 0.606485,
+      "end": 0.619577,
+      "marker": 0.613031
+    },
+    {
+      "number": 14,
+      "name": "Spiral",
+      "start": 0.629472,
+      "end": 0.670574,
+      "marker": 0.650023
+    },
+    {
+      "number": 15,
+      "start": 0.700259,
+      "end": 0.741361,
+      "marker": 0.72081
+    },
+    {
+      "number": 16,
+      "start": 0.753539,
+      "end": 0.766783,
+      "marker": 0.760161
+    },
+    {
+      "number": 17,
+      "start": 0.772873,
+      "end": 0.783681,
+      "marker": 0.778277
+    },
+    {
+      "number": 18,
+      "start": 0.788248,
+      "end": 0.801949,
+      "marker": 0.795098
+    },
+    {
+      "number": 19,
+      "name": "Roller Coaster",
+      "start": 0.82661,
+      "end": 0.841833,
+      "marker": 0.834221
+    },
+    {
+      "number": 20,
+      "name": "Hog Pen",
+      "start": 0.882935,
+      "end": 0.913381,
+      "marker": 0.898158
+    }
+  ]
+}

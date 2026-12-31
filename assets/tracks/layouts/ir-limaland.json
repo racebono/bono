@@ -1,0 +1,32 @@
+{
+  "name": "Limaland Motorsports Park",
+  "country": "USA",
+  "length": 427,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100703,
+      "end": 0.250585,
+      "marker": 0.175644
+    },
+    {
+      "number": 2,
+      "start": 0.252927,
+      "end": 0.40281,
+      "marker": 0.327869
+    },
+    {
+      "number": 3,
+      "start": 0.604215,
+      "end": 0.754098,
+      "marker": 0.679157
+    },
+    {
+      "number": 4,
+      "start": 0.75644,
+      "end": 0.906323,
+      "marker": 0.831382
+    }
+  ]
+}

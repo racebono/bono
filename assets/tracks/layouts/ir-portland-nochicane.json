@@ -1,0 +1,62 @@
+{
+  "name": "Portland International Raceway - No Chicane",
+  "country": "USA",
+  "length": 3094,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.214932,
+      "end": 0.264383,
+      "marker": 0.239657
+    },
+    {
+      "number": 2,
+      "start": 0.282805,
+      "end": 0.315126,
+      "marker": 0.298966
+    },
+    {
+      "number": 3,
+      "start": 0.325469,
+      "end": 0.401099,
+      "marker": 0.363284
+    },
+    {
+      "number": 4,
+      "start": 0.417259,
+      "end": 0.435682,
+      "marker": 0.426471
+    },
+    {
+      "number": 5,
+      "start": 0.507111,
+      "end": 0.554622,
+      "marker": 0.530866
+    },
+    {
+      "number": 6,
+      "start": 0.731092,
+      "end": 0.752424,
+      "marker": 0.741758
+    },
+    {
+      "number": 7,
+      "start": 0.754686,
+      "end": 0.781513,
+      "marker": 0.7681
+    },
+    {
+      "number": 8,
+      "start": 0.790562,
+      "end": 0.813187,
+      "marker": 0.801875
+    },
+    {
+      "number": 9,
+      "start": 0.81351,
+      "end": 0.870718,
+      "marker": 0.842114
+    }
+  ]
+}

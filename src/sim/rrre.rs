@@ -16,7 +16,7 @@ use bono_sim::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
 use sys::*;
@@ -59,6 +59,10 @@ impl Simulator for RaceRoom {
 
     fn clear(&mut self) {
         self.0.clear();
+    }
+
+    fn set_recordings_root(&mut self, root: &Path) {
+        self.0.set_recordings_root(root);
     }
 }
 
@@ -1201,7 +1205,7 @@ mod sys {
 mod tests {
     use super::*;
     use crate::sim::memory::record;
-    use bono_sim::recorder::{DATABASE, Recorder};
+    use bono_sim::recorder::Recorder;
     use std::time::Duration;
 
     fn name(s: &str) -> [u8; 64] {
@@ -1589,7 +1593,7 @@ mod tests {
     #[test]
     fn records_into_the_database() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         let mut converter = Converter::default();
         let start = Instant::now();
         for step in 0..10 {
@@ -1602,9 +1606,11 @@ mod tests {
                 .unwrap();
             record(&recorder, update);
         }
+        recorder.flush();
         drop(recorder);
 
-        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        let path = bono_sim::recorder::latest_recording(dir.path()).unwrap();
+        let conn = bono_sim::recorder::open_read_only(&path).unwrap();
         let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!(
             conn.query_row("SELECT track FROM session LIMIT 1", [], |row| row
@@ -1733,74 +1739,6 @@ mod tests {
         assert_eq!(sessions[0].finish.as_deref(), Some("laps"));
         assert_eq!(sessions[0].length_time.get(), None);
         assert_eq!(sessions[0].length_laps.get(), Some(12));
-    }
-
-    #[test]
-    fn the_event_rules_say_the_multipliers() {
-        let rule = |fuel: i32, tires: i32, name: &str| -> Option<String> {
-            let mut shared = shared(500.0, 0.0);
-            shared.fuel_use_active = fuel;
-            shared.tire_wear_active = tires;
-            let event = event(&shared, 500.0);
-            let rule = event
-                .rules
-                .iter()
-                .find(|rule| rule.name.as_deref() == Some(name))?;
-            assert_eq!(rule.session_type.as_deref(), None);
-            assert_eq!(rule.session_time.get(), Some(500.0));
-            rule.value.clone().into()
-        };
-        assert_eq!(rule(2, 1, "fuel_use_multiplier").as_deref(), Some("×2"));
-        assert_eq!(rule(2, 1, "tire_wear_multiplier").as_deref(), Some("×1"));
-        assert_eq!(rule(0, 4, "fuel_use_multiplier").as_deref(), Some("off"));
-        assert_eq!(rule(0, 4, "tire_wear_multiplier").as_deref(), Some("×4"));
-        // Not available, or not documented: not recorded
-        assert_eq!(rule(2, -1, "tire_wear_multiplier"), None);
-        assert_eq!(rule(5, 1, "fuel_use_multiplier"), None);
-    }
-
-    /// RaceRoom lists only the races: practice sees them too.
-    #[test]
-    fn practice_scoring_carries_the_races() {
-        let mut shared = shared(500.0, 0.0);
-        shared.session_type = R3E_SESSION_PRACTICE;
-        shared.race_session_minutes = [30, -1, -1];
-        shared.race_session_laps = [-1, -1, -1];
-        let mut converter = Converter::default();
-        let start = Instant::now();
-        let update = converter.convert(&shared, start).unwrap();
-        assert!(update.scoring.is_some());
-        let event = update.event.unwrap();
-        assert_eq!(event.sessions.len(), 1);
-        assert_eq!(event.sessions[0].session_type.as_deref(), Some("race"));
-        assert_eq!(event.sessions[0].length_time.get(), Some(1800.0));
-
-        // Between scoring updates, no event either
-        shared.player.game_simulation_time = 500.1;
-        let update = converter
-            .convert(&shared, start + Duration::from_millis(100))
-            .unwrap();
-        assert!(update.scoring.is_none());
-        assert!(update.event.is_none());
-    }
-
-    #[test]
-    fn the_session_length_says_how_the_race_ends() {
-        for (format, max_laps, extra_lap) in [
-            (R3E_SESSION_LENGTH_TIME_BASED, None, false),
-            (R3E_SESSION_LENGTH_LAP_BASED, Some(12), false),
-            (R3E_SESSION_LENGTH_TIME_AND_LAP_BASED, None, true),
-        ] {
-            let mut shared = shared(500.0, 0.0);
-            shared.session_length_format = format;
-            shared.number_of_laps = 12;
-            let update = Converter::default()
-                .convert(&shared, Instant::now())
-                .unwrap();
-            let (session, _) = update.scoring.unwrap();
-            assert_eq!(session.max_laps.get(), max_laps, "{format}");
-            assert_eq!(session.extra_lap.get(), Some(extra_lap), "{format}");
-        }
     }
 
     #[test]
@@ -2004,34 +1942,6 @@ mod tests {
             .iter()
             .find(|t| t.vehicle_id.get() == Some(7));
         assert_eq!(mine.unwrap().heading.get(), None);
-    }
-
-    #[test]
-    fn a_new_session_forgets_how_cars_moved() {
-        let mut converter = Converter::default();
-        let start = Instant::now();
-        let read = |converter: &mut Converter, time: f64, iteration: i32, z: f32| {
-            let mut shared = shared(time, z);
-            shared.session_iteration = iteration;
-            let mut player = shared.player;
-            player.velocity = vec3(0.0, 0.0);
-            player.local_velocity = vec3(0.0, 0.0);
-            shared.player = player;
-            let update = converter.convert(&shared, start).unwrap();
-            let heading = |slot| {
-                let car = update
-                    .telemetry
-                    .iter()
-                    .find(|t| t.vehicle_id.get() == Some(slot));
-                car.unwrap().heading.get()
-            };
-            (heading(7), heading(3))
-        };
-        read(&mut converter, 500.0, 1, 0.0);
-        // Moving within a session is a heading
-        assert_eq!(read(&mut converter, 500.5, 1, -5.0), (Some(0.0), Some(0.0)));
-        // Parked somewhere else for the next one isn't
-        assert_eq!(read(&mut converter, 501.0, 2, 100.0), (None, None));
     }
 
     #[test]

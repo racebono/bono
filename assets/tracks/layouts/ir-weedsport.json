@@ -1,0 +1,32 @@
+{
+  "name": "Weedsport Speedway",
+  "country": "USA",
+  "length": 542,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099631,
+      "end": 0.249077,
+      "marker": 0.174354
+    },
+    {
+      "number": 2,
+      "start": 0.250923,
+      "end": 0.398524,
+      "marker": 0.324723
+    },
+    {
+      "number": 3,
+      "start": 0.597786,
+      "end": 0.747232,
+      "marker": 0.672509
+    },
+    {
+      "number": 4,
+      "start": 0.749077,
+      "end": 0.896679,
+      "marker": 0.822878
+    }
+  ]
+}

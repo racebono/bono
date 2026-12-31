@@ -1,0 +1,92 @@
+{
+  "name": "Circuito de Jerez - Ángel Nieto - Grand Prix",
+  "country": "Spain",
+  "length": 4366,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Curva Expo 92",
+      "start": 0.045809,
+      "end": 0.076729,
+      "marker": 0.061269
+    },
+    {
+      "number": 2,
+      "name": "Curva Michelin",
+      "start": 0.099634,
+      "end": 0.137426,
+      "marker": 0.11853
+    },
+    {
+      "number": 3,
+      "name": "Curva 4",
+      "start": 0.177508,
+      "end": 0.219881,
+      "marker": 0.198694
+    },
+    {
+      "number": 4,
+      "name": "Curva Sito Pons",
+      "start": 0.274851,
+      "end": 0.328905,
+      "marker": 0.301878
+    },
+    {
+      "number": 5,
+      "name": "Curva Dry Sac",
+      "start": 0.446633,
+      "end": 0.492442,
+      "marker": 0.469537
+    },
+    {
+      "number": 6,
+      "name": "Curva 7",
+      "start": 0.510765,
+      "end": 0.551993,
+      "marker": 0.531379
+    },
+    {
+      "number": 7,
+      "name": "Curva Aspar",
+      "start": 0.584059,
+      "end": 0.639029,
+      "marker": 0.611544
+    },
+    {
+      "number": 8,
+      "name": "Curva Angel Nieto",
+      "start": 0.658956,
+      "end": 0.693999,
+      "marker": 0.676477
+    },
+    {
+      "number": 9,
+      "name": "Curva Peluqui",
+      "start": 0.70087,
+      "end": 0.732936,
+      "marker": 0.716903
+    },
+    {
+      "number": 10,
+      "name": "Senna Chicane",
+      "start": 0.762712,
+      "end": 0.797068,
+      "marker": 0.77989
+    },
+    {
+      "number": 11,
+      "name": "Curva Ferrari",
+      "start": 0.80394,
+      "end": 0.847458,
+      "marker": 0.825699
+    },
+    {
+      "number": 12,
+      "name": "Curva Lorenzo",
+      "start": 0.893266,
+      "end": 0.932203,
+      "marker": 0.912735
+    }
+  ]
+}

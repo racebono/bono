@@ -1,0 +1,103 @@
+{
+  "name": "Hockenheimring - Modern - National",
+  "length": 3654.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0535,
+      "end": 0.0963,
+      "marker": 0.0749,
+      "number": 1,
+      "name": "Nordkurve"
+    },
+    {
+      "start": 0.214,
+      "end": 0.238,
+      "marker": 0.226,
+      "number": 2
+    },
+    {
+      "start": 0.2397,
+      "end": 0.2523,
+      "marker": 0.246,
+      "number": 3
+    },
+    {
+      "start": 0.2528,
+      "end": 0.2767,
+      "marker": 0.2648,
+      "number": 4
+    },
+    {
+      "start": 0.3317,
+      "end": 0.3919,
+      "marker": 0.3618,
+      "number": 5,
+      "name": "Parabolica"
+    },
+    {
+      "start": 0.4384,
+      "end": 0.4789,
+      "marker": 0.4587,
+      "number": 6
+    },
+    {
+      "start": 0.5126,
+      "end": 0.5317,
+      "marker": 0.5221,
+      "number": 7,
+      "name": "Mercedes-Arena"
+    },
+    {
+      "start": 0.532,
+      "end": 0.5482,
+      "marker": 0.5401,
+      "number": 8
+    },
+    {
+      "start": 0.5536,
+      "end": 0.5972,
+      "marker": 0.5754,
+      "number": 9
+    },
+    {
+      "start": 0.6768,
+      "end": 0.7318,
+      "marker": 0.7043,
+      "number": 10,
+      "name": "Mobil 1 Kurve"
+    },
+    {
+      "start": 0.7729,
+      "end": 0.8084,
+      "marker": 0.7907,
+      "number": 11,
+      "name": "Sachskurve"
+    },
+    {
+      "start": 0.8221,
+      "end": 0.8402,
+      "marker": 0.8312,
+      "number": 12
+    },
+    {
+      "start": 0.8413,
+      "end": 0.8604,
+      "marker": 0.8509,
+      "number": 13
+    },
+    {
+      "start": 0.8686,
+      "end": 0.896,
+      "marker": 0.8823,
+      "number": 14
+    },
+    {
+      "start": 0.899,
+      "end": 0.9565,
+      "marker": 0.9278,
+      "number": 15,
+      "name": "Südkurve"
+    }
+  ]
+}

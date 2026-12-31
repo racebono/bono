@@ -1,0 +1,47 @@
+{
+  "name": "Kansas Speedway - Infield Road Course",
+  "length": 1381.5,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9501,
+      "marker": 0.007,
+      "end": 0.0533,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.0712,
+      "marker": 0.0961,
+      "end": 0.1139,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.185,
+      "marker": 0.2277,
+      "end": 0.2349,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.4875,
+      "marker": 0.5409,
+      "end": 0.5765,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.8327,
+      "marker": 0.8967,
+      "end": 0.943,
+      "direction": 1,
+      "scale": 3
+    }
+  ]
+}

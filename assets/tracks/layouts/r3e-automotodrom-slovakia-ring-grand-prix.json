@@ -1,0 +1,119 @@
+{
+  "name": "Automotodróm Slovakia Ring - Grand Prix",
+  "length": 5922.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1013,
+      "marker": 0.1148,
+      "end": 0.1326,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.2111,
+      "marker": 0.2297,
+      "end": 0.2601,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 3,
+      "start": 0.3538,
+      "marker": 0.3563,
+      "end": 0.3859,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.407,
+      "marker": 0.4104,
+      "end": 0.4256,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 5,
+      "start": 0.4467,
+      "marker": 0.4568,
+      "end": 0.4695,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.483,
+      "marker": 0.5168,
+      "end": 0.5261,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.5294,
+      "marker": 0.5362,
+      "end": 0.5446,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.5556,
+      "marker": 0.5624,
+      "end": 0.5742,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.6063,
+      "marker": 0.6122,
+      "end": 0.6434,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.6949,
+      "marker": 0.7059,
+      "end": 0.7177,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.7203,
+      "marker": 0.7253,
+      "end": 0.7414,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 12,
+      "start": 0.7465,
+      "marker": 0.7524,
+      "end": 0.7591,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 13,
+      "start": 0.8799,
+      "marker": 0.8875,
+      "end": 0.9407,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 14,
+      "start": 0.955,
+      "marker": 0.9584,
+      "end": 0.9668,
+      "direction": 0,
+      "scale": 4
+    }
+  ]
+}

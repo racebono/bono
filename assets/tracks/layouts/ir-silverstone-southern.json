@@ -1,0 +1,49 @@
+{
+  "name": "[Legacy] Silverstone Circuit - 2008 - Southern",
+  "country": "England",
+  "length": 3125,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Vale",
+      "start": 0.0352,
+      "end": 0.06112,
+      "marker": 0.04816
+    },
+    {
+      "number": 2,
+      "name": "Club",
+      "start": 0.06144,
+      "end": 0.15872,
+      "marker": 0.11008
+    },
+    {
+      "number": 3,
+      "name": "Abbey",
+      "start": 0.4192,
+      "end": 0.4736,
+      "marker": 0.4464
+    },
+    {
+      "number": 4,
+      "start": 0.544,
+      "end": 0.6,
+      "marker": 0.572
+    },
+    {
+      "number": 5,
+      "name": "Chapel",
+      "start": 0.60032,
+      "end": 0.6528,
+      "marker": 0.62656
+    },
+    {
+      "number": 6,
+      "name": "Stowe",
+      "start": 0.85856,
+      "end": 0.95616,
+      "marker": 0.90736
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "name": "Kentucky Speedway - Oval",
+  "country": "USA",
+  "length": 2352,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099915,
+      "end": 0.249575,
+      "marker": 0.174745
+    },
+    {
+      "number": 2,
+      "start": 0.25,
+      "end": 0.39966,
+      "marker": 0.32483
+    },
+    {
+      "number": 3,
+      "start": 0.59949,
+      "end": 0.74915,
+      "marker": 0.67432
+    },
+    {
+      "number": 4,
+      "start": 0.749575,
+      "end": 0.899235,
+      "marker": 0.824405
+    },
+    {
+      "number": 5,
+      "name": "Tri-Oval",
+      "start": 0.945578,
+      "end": 0.995323,
+      "marker": 0.970451
+    }
+  ]
+}

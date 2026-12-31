@@ -1,0 +1,63 @@
+{
+  "name": "Charlotte Motor Speedway - Infield Road Course",
+  "length": 1251.7,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0119,
+      "marker": 0.0317,
+      "end": 0.0713,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.1228,
+      "marker": 0.1545,
+      "end": 0.2535,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.2654,
+      "marker": 0.2852,
+      "end": 0.3803,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.4199,
+      "marker": 0.4595,
+      "end": 0.511,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.5902,
+      "marker": 0.606,
+      "end": 0.6179,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.7407,
+      "marker": 0.7645,
+      "end": 0.8318,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.8437,
+      "marker": 0.8754,
+      "end": 0.919,
+      "direction": 1,
+      "scale": 2
+    }
+  ]
+}

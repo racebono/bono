@@ -1,0 +1,90 @@
+{
+  "name": "Thruxton Circuit",
+  "country": "United Kingdom",
+  "length": 3739,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Allard",
+      "start": 0.013373,
+      "end": 0.074886,
+      "marker": 0.044129
+    },
+    {
+      "number": 2,
+      "name": "Campbell",
+      "start": 0.163145,
+      "end": 0.200053,
+      "marker": 0.181599
+    },
+    {
+      "number": 3,
+      "name": "Cobb",
+      "start": 0.200321,
+      "end": 0.235357,
+      "marker": 0.217839
+    },
+    {
+      "number": 4,
+      "name": "Segrave",
+      "start": 0.235624,
+      "end": 0.278149,
+      "marker": 0.256887
+    },
+    {
+      "number": 5,
+      "name": "Noble",
+      "start": 0.35571,
+      "end": 0.422573,
+      "marker": 0.389141
+    },
+    {
+      "number": 6,
+      "name": "Goodwood",
+      "start": 0.457342,
+      "end": 0.539182,
+      "marker": 0.498262
+    },
+    {
+      "number": 7,
+      "name": "Village",
+      "start": 0.587858,
+      "end": 0.623161,
+      "marker": 0.605509
+    },
+    {
+      "number": 8,
+      "name": "Church",
+      "start": 0.653651,
+      "end": 0.717572,
+      "marker": 0.685611
+    },
+    {
+      "number": 9,
+      "name": "Brooklands",
+      "start": 0.815726,
+      "end": 0.869216,
+      "marker": 0.842471
+    },
+    {
+      "number": 10,
+      "start": 0.895961,
+      "end": 0.925381,
+      "marker": 0.910671
+    },
+    {
+      "number": 11,
+      "name": "Club",
+      "start": 0.925649,
+      "end": 0.941428,
+      "marker": 0.933538
+    },
+    {
+      "number": 12,
+      "start": 0.941696,
+      "end": 0.962824,
+      "marker": 0.95226
+    }
+  ]
+}

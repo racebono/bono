@@ -1,0 +1,111 @@
+{
+  "name": "Indianapolis Motor Speedway - Modern - Historic",
+  "length": 4192.0,
+  "source": "Bono track catalog (MIT); geometry © bacinger/f1-circuits (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1555,
+      "marker": 0.1616,
+      "end": 0.169,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1739,
+      "marker": 0.1861,
+      "end": 0.1971,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.2033,
+      "marker": 0.2094,
+      "end": 0.24,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.2522,
+      "marker": 0.2584,
+      "end": 0.2816,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.3049,
+      "marker": 0.3159,
+      "end": 0.3233,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.3526,
+      "marker": 0.3649,
+      "end": 0.4016,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.4077,
+      "marker": 0.4163,
+      "end": 0.4384,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.5608,
+      "marker": 0.5669,
+      "end": 0.5902,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.5963,
+      "marker": 0.611,
+      "end": 0.6159,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.6183,
+      "marker": 0.6245,
+      "end": 0.6379,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.6502,
+      "marker": 0.6563,
+      "end": 0.6845,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.7126,
+      "marker": 0.7236,
+      "end": 0.7751,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 13,
+      "start": 0.8302,
+      "marker": 0.8326,
+      "end": 0.8522,
+      "direction": 1,
+      "scale": 5
+    }
+  ]
+}

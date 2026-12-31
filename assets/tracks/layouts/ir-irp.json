@@ -1,0 +1,32 @@
+{
+  "name": "Lucas Oil Indianapolis Raceway Park - Oval",
+  "country": "USA",
+  "length": 1083,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099723,
+      "end": 0.249307,
+      "marker": 0.174515
+    },
+    {
+      "number": 2,
+      "start": 0.250231,
+      "end": 0.398892,
+      "marker": 0.324561
+    },
+    {
+      "number": 3,
+      "start": 0.598338,
+      "end": 0.747922,
+      "marker": 0.67313
+    },
+    {
+      "number": 4,
+      "start": 0.748846,
+      "end": 0.897507,
+      "marker": 0.823176
+    }
+  ]
+}

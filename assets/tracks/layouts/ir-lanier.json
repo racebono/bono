@@ -1,0 +1,32 @@
+{
+  "name": "Lanier National Speedway - Asphalt",
+  "country": "USA",
+  "length": 506,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100791,
+      "end": 0.250988,
+      "marker": 0.175889
+    },
+    {
+      "number": 2,
+      "start": 0.252964,
+      "end": 0.403162,
+      "marker": 0.328063
+    },
+    {
+      "number": 3,
+      "start": 0.604743,
+      "end": 0.754941,
+      "marker": 0.679842
+    },
+    {
+      "number": 4,
+      "start": 0.756917,
+      "end": 0.907115,
+      "marker": 0.832016
+    }
+  ]
+}

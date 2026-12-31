@@ -1,0 +1,32 @@
+{
+  "name": "Chili Bowl",
+  "country": "USA",
+  "length": 279,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100358,
+      "end": 0.250896,
+      "marker": 0.175627
+    },
+    {
+      "number": 2,
+      "start": 0.25448,
+      "end": 0.401434,
+      "marker": 0.327957
+    },
+    {
+      "number": 3,
+      "start": 0.602151,
+      "end": 0.752688,
+      "marker": 0.677419
+    },
+    {
+      "number": 4,
+      "start": 0.756272,
+      "end": 0.903226,
+      "marker": 0.829749
+    }
+  ]
+}

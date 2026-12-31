@@ -1,0 +1,63 @@
+{
+  "name": "Circuito de Navarra - Speed Circuit - Short",
+  "length": 1302.5,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9894,
+      "marker": 0.0045,
+      "end": 0.0385,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.0415,
+      "marker": 0.1095,
+      "end": 0.136,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.1964,
+      "marker": 0.219,
+      "end": 0.2455,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.608,
+      "marker": 0.6307,
+      "end": 0.7817,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.8573,
+      "marker": 0.8686,
+      "end": 0.8799,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.9026,
+      "marker": 0.9139,
+      "end": 0.9252,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 7,
+      "start": 0.9479,
+      "marker": 0.9592,
+      "end": 0.9706,
+      "direction": 1,
+      "scale": 4
+    }
+  ]
+}

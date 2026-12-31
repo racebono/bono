@@ -1,0 +1,104 @@
+{
+  "name": "Circuit of the Americas - West",
+  "country": "USA",
+  "length": 3640,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.159341,
+      "end": 0.203297,
+      "marker": 0.181319
+    },
+    {
+      "number": 2,
+      "start": 0.225275,
+      "end": 0.263736,
+      "marker": 0.244505
+    },
+    {
+      "number": 3,
+      "start": 0.31044,
+      "end": 0.332418,
+      "marker": 0.321429
+    },
+    {
+      "number": 4,
+      "start": 0.335165,
+      "end": 0.351648,
+      "marker": 0.343407
+    },
+    {
+      "number": 5,
+      "start": 0.354396,
+      "end": 0.381868,
+      "marker": 0.368132
+    },
+    {
+      "number": 6,
+      "start": 0.414835,
+      "end": 0.442308,
+      "marker": 0.428571
+    },
+    {
+      "number": 7,
+      "start": 0.458791,
+      "end": 0.480769,
+      "marker": 0.46978
+    },
+    {
+      "number": 8,
+      "start": 0.524725,
+      "end": 0.557692,
+      "marker": 0.541209
+    },
+    {
+      "number": 9,
+      "start": 0.582418,
+      "end": 0.607143,
+      "marker": 0.59478
+    },
+    {
+      "number": 10,
+      "start": 0.608516,
+      "end": 0.638736,
+      "marker": 0.623626
+    },
+    {
+      "number": 11,
+      "start": 0.654945,
+      "end": 0.689835,
+      "marker": 0.67239
+    },
+    {
+      "number": 12,
+      "start": 0.711538,
+      "end": 0.745879,
+      "marker": 0.728709
+    },
+    {
+      "number": 13,
+      "start": 0.746154,
+      "end": 0.792033,
+      "marker": 0.769093
+    },
+    {
+      "number": 14,
+      "start": 0.792308,
+      "end": 0.835165,
+      "marker": 0.813736
+    },
+    {
+      "number": 15,
+      "start": 0.862637,
+      "end": 0.9,
+      "marker": 0.881319
+    },
+    {
+      "number": 16,
+      "start": 0.945055,
+      "end": 0.978022,
+      "marker": 0.961538
+    }
+  ]
+}

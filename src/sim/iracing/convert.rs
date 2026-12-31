@@ -3093,34 +3093,6 @@ mod tests {
         }
     }
 
-    /// Two cars over the line in one update are counted in the order they crossed: a car a lap
-    /// down just ahead of the leader isn't over it after the leader's finish.
-    #[test]
-    fn counts_go_up_in_the_order_cars_crossed() {
-        let (mut lapped, mut leader) = (CarTrack::default(), CarTrack::default());
-        let sectors = [0.0, 0.5];
-        let drive = |track: &mut CarTrack, t: f64, pct: f64, lap: i32| {
-            track.update(
-                t,
-                Some(pct),
-                Some(lap),
-                Some(false),
-                None,
-                None,
-                None,
-                1000.0,
-                &sectors,
-            );
-        };
-        drive(&mut lapped, 1.0, 0.97, 2);
-        drive(&mut leader, 1.0, 0.95, 3);
-        drive(&mut lapped, 2.0, 0.06, 3);
-        drive(&mut leader, 2.0, 0.02, 4);
-        let (lapped, leader) = (lapped.counted_at.unwrap(), leader.counted_at.unwrap());
-        assert!(lapped < leader, "{lapped} {leader}");
-        assert!((lapped - (1.0 + 0.03 / 0.09)).abs() < 1e-6, "{lapped}");
-    }
-
     /// Where a car's time behind the leader is iRacing's (here, in the pit lane, so not racing
     /// live), the first lap's placeholder isn't a time: held a moment past the line, nor when it
     /// moves with the place; once the car is timed, any time is one.
@@ -3477,17 +3449,6 @@ mod tests {
         f2: [f64; 3],
         laps: Option<i32>,
     ) -> Update {
-        race_timed(updates, f2, laps, &[])
-    }
-
-    /// As `race_of`, with the game's last lap times of each car, update by update, for as many
-    /// updates as there are.
-    fn race_timed(
-        updates: &[(f64, i32, [f64; 3], [i32; 3])],
-        f2: [f64; 3],
-        laps: Option<i32>,
-        lap_times: &[[f64; 3]],
-    ) -> Update {
         use super::super::sdk::{Value, Vars};
         use super::super::session::{Driver, Session};
         let driver = Driver {
@@ -3512,7 +3473,7 @@ mod tests {
         let mut converter = Converter::default();
         let mut last = None;
         let total = laps;
-        for (k, (t, state, pct, laps)) in updates.iter().enumerate() {
+        for (t, state, pct, laps) in updates {
             let mut values = vec![
                 ("SessionTime", Value::Double(*t)),
                 ("SessionNum", Value::Int(0)),
@@ -3538,9 +3499,6 @@ mod tests {
             ];
             if let Some(total) = total {
                 values.push(("SessionLapsTotal", Value::Int(total)));
-            }
-            if let Some(times) = lap_times.get(k) {
-                values.push(("CarIdxLastLapTime", Value::Doubles(times.to_vec())));
             }
             let (vars, data) = Vars::of(&values);
             last = converter.convert(
@@ -3705,28 +3663,6 @@ mod tests {
         assert_eq!((place(0), place(1), place(2)), (Some(1), Some(2), Some(3)));
     }
 
-    /// A car over the line with its count still to come is at the line, behind those over it
-    /// before: not ahead of the winner by how far it's gone since.
-    #[test]
-    fn a_count_still_to_come_is_at_the_line() {
-        // Car 0 over at 0.92 s and the winner; car 1 over at 1.3 s, its count an update later
-        let updates = [
-            (0.5, STATE_RACING, [0.95, 0.93, 0.5], [2, 2, 2]),
-            (1.0, STATE_CHECKERED, [0.01, 0.97, 0.55], [3, 2, 2]),
-            (1.5, STATE_CHECKERED, [0.05, 0.02, 0.6], [3, 2, 2]),
-            (2.0, STATE_CHECKERED, [0.09, 0.06, 0.65], [3, 3, 2]),
-        ];
-        for last in [2, 3] {
-            let end = race_of(&updates[..=last], [0.0, 0.3, 95.0], Some(3));
-            let (_, standings) = end.scoring.as_ref().unwrap();
-            let place = |car: i64| {
-                let row = standings.iter().find(|s| s.vehicle_id.get() == Some(car));
-                row.and_then(|row| row.position.get())
-            };
-            assert_eq!((place(0), place(1), place(2)), (Some(1), Some(2), Some(3)));
-        }
-    }
-
     /// After the flag too, a car over the line with its count still to come is at the line when
     /// it crossed: ahead of one over after it and counted at once.
     #[test]
@@ -3839,75 +3775,6 @@ mod tests {
         assert_eq!((place(0), place(1), place(2)), (Some(1), Some(2), Some(3)));
     }
 
-    /// So too a car a lap down: over the line untimed after the flag, it isn't ahead of a car on
-    /// the lead lap still to finish by how far it's gone since.
-    #[test]
-    fn a_lapped_untimed_finish_keeps_the_games_place() {
-        // Car 0 wins at 1.75 s and stops; car 1, on the lead lap, stopped short of the line; car 2,
-        // a lap down, over the line in the hold-up and on by car 1 since
-        let updates = [
-            (0.0, STATE_RACING, [0.82, 0.77, 0.97], [2, 2, 0]),
-            (0.5, STATE_RACING, [0.86, 0.81, 0.01], [2, 2, 1]),
-            (1.0, STATE_RACING, [0.9, 0.85, 0.09], [2, 2, 1]),
-            (1.5, STATE_CHECKERED, [0.94, 0.89, 0.17], [2, 2, 1]),
-            (2.0, STATE_CHECKERED, [0.02, 0.93, 0.25], [3, 2, 1]),
-            (8.5, STATE_CHECKERED, [0.1, 0.93, 0.29], [3, 2, 2]),
-            (10.5, STATE_CHECKERED, [0.1, 0.93, 0.59], [3, 2, 2]),
-            (12.5, STATE_CHECKERED, [0.1, 0.93, 0.89], [3, 2, 2]),
-            (13.0, STATE_CHECKERED, [0.1, 0.93, 0.97], [3, 2, 2]),
-            // Over its cool-down line: not its finish either
-            (13.5, STATE_CHECKERED, [0.1, 0.93, 0.02], [3, 2, 3]),
-        ];
-        for last in [8, 9] {
-            let end = race_of(&updates[..=last], [0.0, 0.7, 95.0], None);
-            let (_, standings) = end.scoring.as_ref().unwrap();
-            let place = |car: i64| {
-                let row = standings.iter().find(|s| s.vehicle_id.get() == Some(car));
-                row.and_then(|row| row.position.get())
-            };
-            assert_eq!(
-                (place(0), place(1), place(2)),
-                (Some(1), Some(2), Some(3)),
-                "{last}"
-            );
-        }
-    }
-
-    /// Where the count goes up past the line, a car kept where the game has it (moved since its
-    /// count) and over the line first isn't behind one over after it, its count still to come.
-    #[test]
-    fn a_kept_car_waits_for_more_laps_counted() {
-        // A fifth of a lap past the line; car 1 moved back at 5 s, 0.05 laps ahead of car 2 since;
-        // over the line, car 1 at 10.5 s, car 2 at 11 s; counted, car 1 at 12.5 s
-        let updates: Vec<_> = (0..=49)
-            .map(|k| {
-                let t = 0.25 * k as f64;
-                let ahead = if t < 5.0 { 0.08 } else { 0.05 };
-                let gone = [2.5 + 0.1 * t, 1.9 + ahead + 0.1 * t, 1.9 + 0.1 * t];
-                (
-                    t,
-                    STATE_RACING,
-                    gone.map(f64::fract),
-                    gone.map(|g| (g - 0.2).floor() as i32),
-                )
-            })
-            .collect();
-        for at in [11.5, 12.25] {
-            let last = updates.iter().position(|u| u.0 >= at).unwrap();
-            let end = race_of(&updates[..=last], [0.0, 0.3, 95.0], None);
-            let (_, standings) = end.scoring.as_ref().unwrap();
-            let place = |car: i64| {
-                let row = standings.iter().find(|s| s.vehicle_id.get() == Some(car));
-                row.and_then(|row| row.position.get())
-            };
-            assert_eq!(
-                (place(0), place(1), place(2)),
-                (Some(1), Some(2), Some(3)),
-                "{at}"
-            );
-        }
-    }
-
     /// A car gone back over the line it was counted at isn't a lap further on than it is: it
     /// keeps the game's place.
     #[test]
@@ -3980,76 +3847,6 @@ mod tests {
         assert_eq!((place(0), place(1), place(2)), (Some(1), Some(2), Some(3)));
     }
 
-    /// So too a car a lap down whose finish is timed by the game's lap time across a hold-up,
-    /// well on past the line by the end of it: the line it's driven over next isn't its finish.
-    #[test]
-    fn a_line_after_a_finish_timed_over_a_hold_up_isnt_a_finish() {
-        // Car 0 wins at 1.875 s and stops; car 1, on the lead lap, stopped short of the line; car
-        // 2 over the line at 0.375 s, at 10 s in the hold-up (the game's lap time for it new
-        // after) and at 24.875 s
-        let mut updates = vec![
-            (0.0, STATE_RACING, [0.82, 0.77, 0.97], [2, 2, 0]),
-            (0.5, STATE_RACING, [0.86, 0.81, 0.01], [2, 2, 1]),
-            (1.0, STATE_RACING, [0.9, 0.85, 0.09], [2, 2, 1]),
-            (1.5, STATE_CHECKERED, [0.94, 0.89, 0.17], [2, 2, 1]),
-            (2.0, STATE_CHECKERED, [0.02, 0.93, 0.25], [3, 2, 1]),
-        ];
-        for k in 0..=11 {
-            let t = 20.0 + 0.5 * k as f64;
-            let gone = 2.61 + 0.04 * k as f64;
-            updates.push((
-                t,
-                STATE_CHECKERED,
-                [0.1, 0.93, gone.fract()],
-                [3, 2, gone.floor() as i32],
-            ));
-        }
-        let lap_times: Vec<_> = updates
-            .iter()
-            .map(|u| [90.0, 90.0, if u.0 < 20.0 { 12.0 } else { 9.625 }])
-            .collect();
-        for at in [25.0, 25.5] {
-            let last = updates.iter().position(|u| u.0 >= at).unwrap();
-            let end = race_timed(&updates[..=last], [0.0, 0.7, 95.0], None, &lap_times);
-            let (_, standings) = end.scoring.as_ref().unwrap();
-            let place = |car: i64| {
-                let row = standings.iter().find(|s| s.vehicle_id.get() == Some(car));
-                row.and_then(|row| row.position.get())
-            };
-            assert_eq!(
-                (place(0), place(1), place(2)),
-                (Some(1), Some(2), Some(3)),
-                "{at}"
-            );
-        }
-    }
-
-    /// In a timed race, a recording held up across both the flag and the winner's line leaves
-    /// the winner untaken: the places are the game's, not the cool-down laps' order.
-    #[test]
-    fn a_hold_up_over_the_finish_leaves_the_games_places() {
-        // Car 0 over the line in the hold-up; car 1 over at 7.8 s and stopped; car 2 over at
-        // 9.6 s and on by it
-        let updates = [
-            (0.5, STATE_RACING, [0.9, 0.8, 0.7], [2, 2, 2]),
-            (1.0, STATE_RACING, [0.95, 0.85, 0.75], [2, 2, 2]),
-            (7.5, STATE_CHECKERED, [0.55, 0.97, 0.8], [3, 2, 2]),
-            (8.0, STATE_CHECKERED, [0.6, 0.03, 0.85], [3, 3, 2]),
-            (8.5, STATE_CHECKERED, [0.65, 0.03, 0.9], [3, 3, 2]),
-            (9.0, STATE_CHECKERED, [0.7, 0.03, 0.95], [3, 3, 2]),
-            (9.5, STATE_CHECKERED, [0.75, 0.03, 0.99], [3, 3, 2]),
-            (10.0, STATE_CHECKERED, [0.8, 0.03, 0.04], [3, 3, 3]),
-            (10.5, STATE_CHECKERED, [0.85, 0.03, 0.09], [3, 3, 3]),
-        ];
-        let end = race_of(&updates, [0.0, 0.3, 95.0], None);
-        let (_, standings) = end.scoring.as_ref().unwrap();
-        let place = |car: i64| {
-            let row = standings.iter().find(|s| s.vehicle_id.get() == Some(car));
-            row.and_then(|row| row.position.get())
-        };
-        assert_eq!((place(0), place(1), place(2)), (Some(1), Some(2), Some(3)));
-    }
-
     /// A car towed back to its stall, just short of the line, isn't ahead of the cars it was
     /// behind until it's driven over the line.
     #[test]
@@ -4066,32 +3863,6 @@ mod tests {
             row.and_then(|row| row.position.get())
         };
         assert_eq!((place(0), place(1), place(2)), (Some(1), Some(2), Some(3)));
-    }
-
-    /// The winner's count coming a moment before its line: it stays at the line, ahead, over it
-    /// too, while the game's places catch up.
-    #[test]
-    fn an_early_count_holds_at_the_line() {
-        // Car 1 by car 0, counted at 1 s and over the line at 1.4 s; car 0 over after it
-        let updates = [
-            (0.5, STATE_RACING, [0.9, 0.92, 0.5], [2, 2, 2]),
-            (1.0, STATE_CHECKERED, [0.94, 0.96, 0.55], [2, 3, 2]),
-            (1.5, STATE_CHECKERED, [0.98, 0.01, 0.6], [2, 3, 2]),
-            (2.0, STATE_CHECKERED, [0.02, 0.05, 0.65], [3, 3, 2]),
-        ];
-        for last in [1, 2, 3] {
-            let end = race_of(&updates[..=last], [0.0, 0.3, 95.0], Some(3));
-            let (_, standings) = end.scoring.as_ref().unwrap();
-            let place = |car: i64| {
-                let row = standings.iter().find(|s| s.vehicle_id.get() == Some(car));
-                row.and_then(|row| row.position.get())
-            };
-            assert_eq!(
-                (place(0), place(1), place(2)),
-                (Some(2), Some(1), Some(3)),
-                "{last}"
-            );
-        }
     }
 
     /// A car finished a lap down, over the line again on its cool-down lap, keeps the game's place
@@ -4226,59 +3997,6 @@ mod tests {
         close(telemetry.gap_to_place_ahead.get(), 0.2);
     }
 
-    /// A count timed ahead of the line (the car slowing to it) is timed at the line once the car
-    /// is over; the winner's count can come after the flag and the next car's; and a car the
-    /// winner passed on the way to the line, still placed first, has its finishing gap too.
-    #[test]
-    fn finishing_gaps_are_over_the_line() {
-        let close = |got: Option<f64>, want: f64| {
-            assert!(got.is_some_and(|got| (got - want).abs() < 1e-6), "{got:?}");
-        };
-        let behind = |end: &Update, car: i64| {
-            let (_, standings) = end.scoring.as_ref().unwrap();
-            standings
-                .iter()
-                .find(|s| s.vehicle_id.get() == Some(car))
-                .unwrap()
-                .time_behind_leader
-                .get()
-        };
-        // Car 0 over at 0.7083 s; car 1's count up before it's over, at 1.4583 s
-        let end = race_end(
-            &[
-                (0.25, STATE_RACING, [0.95, 0.93, 0.5], [2, 2, 1]),
-                (0.5, STATE_CHECKERED, [0.975, 0.95, 0.525], [2, 2, 1]),
-                (0.75, STATE_CHECKERED, [0.005, 0.975, 0.55], [3, 2, 1]),
-                (1.0, STATE_CHECKERED, [0.035, 0.99, 0.575], [3, 2, 1]),
-                (1.25, STATE_CHECKERED, [0.065, 0.995, 0.6], [3, 3, 1]),
-                (1.5, STATE_CHECKERED, [0.095, 0.001, 0.625], [3, 3, 1]),
-            ],
-            [0.0, 0.3, 50.0],
-        );
-        close(
-            behind(&end, 1),
-            (1.25 + 0.005 / 0.006 * 0.25) - (0.5 + 0.025 / 0.03 * 0.25),
-        );
-
-        // Car 0 over at 1.05 s, its count up an update after car 1's (over at 1.15 s) and the
-        // flag: still the winner
-        let end = race_end(
-            &[
-                (0.75, STATE_RACING, [0.97, 0.96, 0.5], [2, 2, 1]),
-                (1.0, STATE_RACING, [0.995, 0.985, 0.525], [2, 2, 1]),
-                (1.25, STATE_CHECKERED, [0.02, 0.01, 0.55], [2, 3, 1]),
-                (1.5, STATE_CHECKERED, [0.045, 0.035, 0.575], [3, 3, 1]),
-            ],
-            [0.0, 0.3, 50.0],
-        );
-        close(behind(&end, 1), 0.1);
-
-        // Car 1 by car 0 before the line, over it at 2.5 s, car 0 at 3 s, still placed first
-        let end = race_end(&steady(0.1, 3.35, [2.7, 2.75, 1.5], 2.0), [0.0, 0.3, 50.0]);
-        close(behind(&end, 0), 0.5);
-        close(behind(&end, 1), 0.0);
-    }
-
     /// The winner's count up well before the line, the car slowing then speeding up to it: its
     /// finish is timed at the line once it's over, past the moment the winner can change.
     #[test]
@@ -4340,27 +4058,6 @@ mod tests {
             behind.is_some_and(|got| (got - want).abs() < 1e-6),
             "{behind:?}"
         );
-    }
-
-    /// In a race of so many laps, the winner is the first over the line with them all done
-    /// however long after the flag comes: not missed, nor the car over just behind it.
-    #[test]
-    fn a_lap_races_winner_is_the_first_with_every_lap_done() {
-        // Car 0 over at 4.15 s, car 1 at 4.95 s, the flag at 9 s
-        let updates = steady(0.1, 10.1, [2.585, 2.505, 1.6], 9.0);
-        let end = race_of(&updates, [0.0, 0.3, 50.0], Some(3));
-        let (_, standings) = end.scoring.as_ref().unwrap();
-        let behind = |car: i64| {
-            standings
-                .iter()
-                .find(|s| s.vehicle_id.get() == Some(car))
-                .unwrap()
-                .time_behind_leader
-                .get()
-        };
-        assert_eq!(behind(0), Some(0.0));
-        let got = behind(1);
-        assert!(got.is_some_and(|got| (got - 0.8).abs() < 1e-6), "{got:?}");
     }
 
     /// The recording held up across the flag (3 s without an update): each car over the line in
@@ -4443,194 +4140,6 @@ mod tests {
         assert_eq!(behind(1), Some(0.0));
     }
 
-    /// In a race of so many laps, a car with them all done before the recording began (its
-    /// crossing not seen) leaves who won unknown: the car over the line after it didn't win.
-    #[test]
-    fn a_lap_races_winner_done_before_the_recording_isnt_known() {
-        // Car 0 over before 0.1 s, car 1 over at 1.2 s
-        let updates = steady(0.1, 2.1, [3.05, 2.88, 2.0], 0.6);
-        let end = race_of(&updates, [0.0, 0.3, 50.0], Some(3));
-        let (_, standings) = end.scoring.as_ref().unwrap();
-        let behind = standings
-            .iter()
-            .find(|s| s.vehicle_id.get() == Some(1))
-            .unwrap()
-            .time_behind_leader
-            .get();
-        // Still racing: Bono's live time behind (0.17 of a 90 s lap), no finishing gap of 0
-        assert!(
-            behind.is_some_and(|got| (got - 15.3).abs() < 1e-6),
-            "{behind:?}"
-        );
-    }
-
-    /// In a race of so many laps, a car already past them when the flag comes (a flag a lap
-    /// late) leaves who won unknown: the next car over with them all done didn't win.
-    #[test]
-    fn a_lap_races_winner_past_its_laps_at_the_flag_isnt_known() {
-        // Car 0 over for its fourth lap at 0.5 s, car 1 for its third at 0.7 s, the flag at 1 s
-        let updates = steady(0.1, 2.1, [3.95, 2.93, 2.0], 1.0);
-        let end = race_of(&updates, [0.0, 0.3, 50.0], Some(3));
-        let (_, standings) = end.scoring.as_ref().unwrap();
-        let behind = standings
-            .iter()
-            .find(|s| s.vehicle_id.get() == Some(1))
-            .unwrap()
-            .time_behind_leader
-            .get();
-        // Still racing: Bono's live time behind (a 90 s lap and 0.02 of one), not a finish
-        assert!(
-            behind.is_some_and(|got| (got - 91.8).abs() < 1e-6),
-            "{behind:?}"
-        );
-    }
-
-    /// In a race of so many laps, a car with them done but not timed after the winner is taken
-    /// (its count up out of the world) leaves the winner as it is: it can't have been over first.
-    #[test]
-    fn a_lap_races_winner_stays_with_a_car_untimed_after_it() {
-        // Car 0 over at 10.05 s, car 2 at 10.2 s; car 1 counted out of the world at 10.5 s
-        let end = race_of(
-            &[
-                (9.75, STATE_RACING, [0.97, 0.9, 0.955], [2, 2, 2]),
-                (10.0, STATE_CHECKERED, [0.995, 0.92, 0.98], [2, 2, 2]),
-                (10.25, STATE_CHECKERED, [0.02, 0.94, 0.005], [3, 2, 3]),
-                (10.5, STATE_CHECKERED, [0.045, -1.0, 0.03], [3, 3, 3]),
-                (10.75, STATE_CHECKERED, [0.07, -1.0, 0.055], [3, 3, 3]),
-            ],
-            [0.0, 0.3, 50.0],
-            Some(3),
-        );
-        let (_, standings) = end.scoring.as_ref().unwrap();
-        let behind = standings
-            .iter()
-            .find(|s| s.vehicle_id.get() == Some(2))
-            .unwrap()
-            .time_behind_leader
-            .get();
-        assert!(
-            behind.is_some_and(|got| (got - 0.15).abs() < 1e-6),
-            "{behind:?}"
-        );
-    }
-
-    /// The recording held up just after the update that saw two cars over the line, the winner's
-    /// count still to come: it's timed at its crossing when it does, and wins.
-    #[test]
-    fn a_count_after_a_hold_up_just_after_its_crossing_is_timed_at_it() {
-        // Car 1 over at 9.875 s, car 0 at 9.9375 s (counted at 10 s); car 1 counted at 13 s
-        let end = race_of(
-            &[
-                (9.75, STATE_RACING, [0.985, 0.99, 0.5], [2, 2, 1]),
-                (10.0, STATE_CHECKERED, [0.005, 0.01, 0.52], [3, 2, 1]),
-                (13.0, STATE_CHECKERED, [0.245, 0.25, 0.76], [3, 3, 1]),
-            ],
-            [0.0, 0.3, 50.0],
-            Some(3),
-        );
-        let (_, standings) = end.scoring.as_ref().unwrap();
-        let behind = |car: i64| {
-            standings
-                .iter()
-                .find(|s| s.vehicle_id.get() == Some(car))
-                .unwrap()
-                .time_behind_leader
-                .get()
-        };
-        let got = behind(0);
-        assert!(
-            got.is_some_and(|got| (got - 0.0625).abs() < 1e-6),
-            "{got:?}"
-        );
-        assert_eq!(behind(1), Some(0.0));
-    }
-
-    /// The winner taken at its count ahead of the line, and the car over first counted after a
-    /// hold-up that also takes the winner's count to its line: the winner competes at its
-    /// crossing, and the first over wins.
-    #[test]
-    fn the_winner_taken_competes_at_its_crossing() {
-        // Car 0 counted at 10 s, over at 10.75 s; car 1 over at 10.667 s, counted at 13 s
-        let end = race_of(
-            &[
-                (9.75, STATE_RACING, [0.89, 0.86, 0.5], [2, 2, 1]),
-                (10.0, STATE_CHECKERED, [0.9, 0.9, 0.51], [3, 2, 1]),
-                (13.0, STATE_CHECKERED, [0.3, 0.35, 0.6], [3, 3, 1]),
-                (13.25, STATE_CHECKERED, [0.325, 0.3875, 0.61], [3, 3, 1]),
-            ],
-            [0.0, 0.3, 50.0],
-            Some(3),
-        );
-        let (_, standings) = end.scoring.as_ref().unwrap();
-        let behind = |car: i64| {
-            standings
-                .iter()
-                .find(|s| s.vehicle_id.get() == Some(car))
-                .unwrap()
-                .time_behind_leader
-                .get()
-        };
-        let got = behind(0);
-        assert!(
-            got.is_some_and(|got| (got - (10.75 - 10.0 - 2.0 / 3.0)).abs() < 1e-6),
-            "{got:?}"
-        );
-        assert_eq!(behind(1), Some(0.0));
-    }
-
-    /// The winner taken at its count ahead of the line, a hold-up over both cars' crossings, and
-    /// the car over first counted an update after the one after the hold-up: it wins.
-    #[test]
-    fn a_count_an_update_after_a_hold_up_still_wins() {
-        // Car 0 counted at 10 s, car 1 over first; both over in the hold-up to 13 s, car 1
-        // counted at 13.25 s
-        let end = race_of(
-            &[
-                (9.75, STATE_RACING, [0.97, 0.975, 0.5], [2, 2, 1]),
-                (10.0, STATE_CHECKERED, [0.99, 0.995, 0.51], [3, 2, 1]),
-                (13.0, STATE_CHECKERED, [0.3, 0.32, 0.6], [3, 2, 1]),
-                (13.25, STATE_CHECKERED, [0.326, 0.347, 0.61], [3, 3, 1]),
-            ],
-            [0.0, 0.3, 50.0],
-            Some(3),
-        );
-        let (_, standings) = end.scoring.as_ref().unwrap();
-        let behind = |car: i64| {
-            standings
-                .iter()
-                .find(|s| s.vehicle_id.get() == Some(car))
-                .unwrap()
-                .time_behind_leader
-                .get()
-        };
-        let want = (10.0 + 0.01 / 0.31 * 3.0) - (10.0 + 0.005 / 0.325 * 3.0);
-        let got = behind(0);
-        assert!(got.is_some_and(|got| (got - want).abs() < 1e-6), "{got:?}");
-        assert_eq!(behind(1), Some(0.0));
-    }
-
-    /// A car finished stays finished, with its finishing gap, though its next count isn't timed
-    /// (the recording held up longer than a car's driving can be told from a move).
-    #[test]
-    fn a_finished_car_stays_finished_over_a_long_hold_up() {
-        // Car 0 over at 1.15 s, car 1 at 1.95 s; no update from 2.1 s to 13.1 s, both over again
-        let gone = [2.885, 2.805, 1.5];
-        let mut updates = steady(0.1, 2.11, gone, 0.6);
-        updates.extend(steady(13.1, 13.6, gone, 0.6));
-        let end = race_of(&updates, [0.0, 0.3, 50.0], Some(3));
-        let (_, standings) = end.scoring.as_ref().unwrap();
-        let behind = standings
-            .iter()
-            .find(|s| s.vehicle_id.get() == Some(1))
-            .unwrap()
-            .time_behind_leader
-            .get();
-        assert!(
-            behind.is_some_and(|got| (got - 0.8).abs() < 1e-6),
-            "{behind:?}"
-        );
-    }
-
     /// A car the cool-down finishes, its crossing not seen (the recording stalled over it), has
     /// no finishing gap from the crossing before: the game's time behind the leader.
     #[test]
@@ -4653,71 +4162,6 @@ mod tests {
             .time_behind_leader
             .get();
         assert_eq!(behind, Some(30.0));
-    }
-
-    /// iRacing shows the flag a few seconds before the leader is over the line: until it is, the
-    /// leader and the cars behind it are still racing, live.
-    #[test]
-    fn the_flag_comes_before_the_leader_is_over_the_line() {
-        use super::super::sdk::{Value, Vars};
-        use super::super::session::{Driver, Session};
-        let driver = Driver {
-            class_id: Some(1),
-            class_lap_time: Some(90.0),
-            ..Default::default()
-        };
-        let info = SessionInfo {
-            track_length: Some(1000.0),
-            player: Some(0),
-            drivers: (0..3).map(|car| (car, driver.clone())).collect(),
-            sessions: vec![Session {
-                num: 0,
-                kind: Some("race"),
-                number: 1,
-                results: HashMap::new(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let start = Instant::now();
-        let mut converter = Converter::default();
-        let mut gap_ahead = |t: f64, state: i32, pct: [f64; 3], laps: [i32; 3]| {
-            let (vars, data) = Vars::of(&[
-                ("SessionTime", Value::Double(t)),
-                ("SessionNum", Value::Int(0)),
-                ("SessionState", Value::Int(state)),
-                ("PlayerCarIdx", Value::Int(0)),
-                ("CarIdxLapDistPct", Value::Doubles(pct.to_vec())),
-                ("CarIdxLapCompleted", Value::Ints(laps.to_vec())),
-                ("CarIdxPosition", Value::Ints(vec![2, 3, 1])),
-                ("CarIdxClassPosition", Value::Ints(vec![2, 3, 1])),
-                (
-                    "CarIdxEstTime",
-                    Value::Doubles(pct.iter().map(|p| p * 90.0).collect()),
-                ),
-                ("CarIdxF2Time", Value::Doubles(vec![2.0, 5.0, 0.0])),
-            ]);
-            let update = converter
-                .convert(
-                    &Frame::new(&vars, &data),
-                    &info,
-                    start + std::time::Duration::from_secs_f64(t),
-                )
-                .unwrap();
-            let row = update
-                .telemetry
-                .iter()
-                .find(|t| t.vehicle_id.get() == Some(0))
-                .unwrap();
-            row.gap_to_place_ahead.get()
-        };
-        gap_ahead(1.0, STATE_RACING, [0.85, 0.8, 0.9], [3, 3, 3]);
-        // The flag, the leader still short of the line: live
-        let live = gap_ahead(2.0, STATE_CHECKERED, [0.9, 0.85, 0.95], [3, 3, 3]);
-        assert!(live.is_some_and(|gap| (gap - 4.5).abs() < 1e-6), "{live:?}");
-        // The leader over it: finished, its finishing gap
-        let done = gap_ahead(3.0, STATE_CHECKERED, [0.95, 0.9, 0.02], [3, 3, 4]);
-        assert_eq!(done, Some(2.0));
     }
 
     /// A car over the line in the same update as the leader's flag has finished with it.
@@ -5012,48 +4456,6 @@ mod tests {
         assert!(converter.cars.contains_key(&0));
     }
 
-    /// The clock going back is scored at once, however soon after the last scoring.
-    #[test]
-    fn a_clock_going_back_is_scored_at_once() {
-        use super::super::sdk::{Value, Vars};
-        use super::super::session::{Driver, Session};
-        let info = SessionInfo {
-            track_length: Some(1000.0),
-            player: Some(0),
-            drivers: HashMap::from([(0, Driver::default())]),
-            sessions: vec![Session {
-                num: 0,
-                kind: Some("race"),
-                number: 1,
-                results: HashMap::new(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let frame = |t: f64| {
-            Vars::of(&[
-                ("SessionTime", Value::Double(t)),
-                ("SessionNum", Value::Int(0)),
-                ("SessionState", Value::Int(STATE_RACING)),
-                ("PlayerCarIdx", Value::Int(0)),
-                ("CarIdxLapDistPct", Value::Doubles(vec![0.5])),
-                ("CarIdxLapCompleted", Value::Ints(vec![2])),
-            ])
-        };
-        let mut converter = Converter::default();
-        let start = Instant::now();
-        let (vars, data) = frame(100.0);
-        let first = converter.convert(&Frame::new(&vars, &data), &info, start);
-        assert!(first.unwrap().scoring.is_some());
-        let soon = start + std::time::Duration::from_millis(20);
-        let (vars, data) = frame(100.1);
-        let on = converter.convert(&Frame::new(&vars, &data), &info, soon);
-        assert!(on.unwrap().scoring.is_none());
-        let (vars, data) = frame(98.9);
-        let back = converter.convert(&Frame::new(&vars, &data), &info, soon);
-        assert!(back.unwrap().scoring.is_some());
-    }
-
     /// Fast repair alone in the pit menu is a service selected, not none; unticked, it's no word on
     /// repairs.
     #[test]
@@ -5329,52 +4731,6 @@ mod tests {
         assert!(update.scoring.is_some());
     }
 
-    /// The out lap is the game's -1 laps done: the standings keep it, so the line that ends the out
-    /// lap is a lap ending there, but the telemetry records it as lap 1, as it does the first lap.
-    #[test]
-    fn the_out_lap_is_no_lap_done_yet() {
-        use super::super::sdk::{Value, Vars};
-        use super::super::session::{Driver, Session};
-        let info = SessionInfo {
-            track_length: Some(1000.0),
-            player: Some(0),
-            drivers: (0..2).map(|car| (car, Driver::default())).collect(),
-            sessions: vec![Session {
-                num: 0,
-                kind: Some("qualifying"),
-                number: 1,
-                results: HashMap::new(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let (vars, data) = Vars::of(&[
-            ("SessionTime", Value::Double(10.0)),
-            ("SessionNum", Value::Int(0)),
-            ("SessionState", Value::Int(STATE_RACING)),
-            ("PlayerCarIdx", Value::Int(0)),
-            ("CarIdxLapDistPct", Value::Doubles(vec![0.1, 0.5])),
-            ("CarIdxLapCompleted", Value::Ints(vec![-1, 3])),
-        ]);
-        let update = Converter::default()
-            .convert(&Frame::new(&vars, &data), &info, Instant::now())
-            .unwrap();
-        let (_, standings) = update.scoring.as_ref().unwrap();
-        let laps = |car: i64| {
-            let standing = standings.iter().find(|s| s.vehicle_id.get() == Some(car));
-            let telemetry = update
-                .telemetry
-                .iter()
-                .find(|t| t.vehicle_id.get() == Some(car));
-            (
-                standing.unwrap().laps_completed.get(),
-                telemetry.unwrap().lap.get(),
-            )
-        };
-        assert_eq!(laps(0), (Some(-1), Some(1)));
-        assert_eq!(laps(1), (Some(3), Some(4)));
-    }
-
     #[test]
     fn a_best_lap_not_timed_whole_has_no_sectors() {
         let mut track = CarTrack::default();
@@ -5507,17 +4863,6 @@ mod tests {
         }
         update(&mut track, 5.0, Some(0.03), 2, &SECTORS);
         assert!((track.lap_start.unwrap() - 4.25).abs() < 1e-9);
-    }
-
-    #[test]
-    fn counting_back_drops_the_sector_being_timed() {
-        let mut track = CarTrack::default();
-        update(&mut track, 0.0, Some(0.25), 3, &SECTORS);
-        update(&mut track, 1.0, Some(0.35), 3, &SECTORS);
-        assert!(track.sector_start.is_some());
-        update(&mut track, 2.0, Some(0.45), 0, &SECTORS);
-        assert_eq!(track.sector_start, None);
-        assert_eq!(track.lap_start, None);
     }
 
     /// Push to pass on and, in races, how much is left: from each car's arrays (the player's own

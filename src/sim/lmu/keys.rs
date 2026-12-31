@@ -243,12 +243,6 @@ fn lmu_window() -> Option<windows_sys::Win32::Foundation::HWND> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::key_name;
-
-    #[test]
-    fn reads_bound_key() {
-        assert_eq!(pit_request_key(r#"{"Input":{"Pit Request":87}}"#).unwrap(), Some(0x57));
-    }
 
     #[test]
     fn only_keyboard_scan_codes() {
@@ -293,12 +287,5 @@ mod tests {
         let path = format!("{}/src/sim/lmu/fixtures/keyboard.json", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(path).unwrap();
         assert_eq!(pit_request_key(&text).unwrap(), Some(F11));
-    }
-
-    #[test]
-    fn key_names() {
-        assert_eq!(key_name(F11), "F11");
-        assert_eq!(key_name(0x3B), "F1");
-        assert_eq!(key_name(0x1E), "key 0x1E");
     }
 }

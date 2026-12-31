@@ -1,0 +1,107 @@
+{
+  "name": "MotorLand Aragón - Motorcycle National",
+  "length": 2333.8,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9975,
+      "marker": 0.0122,
+      "end": 0.027,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.0526,
+      "marker": 0.0652,
+      "end": 0.0863,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.1178,
+      "marker": 0.1368,
+      "end": 0.1515,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.1599,
+      "marker": 0.1831,
+      "end": 0.1915,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2441,
+      "marker": 0.2525,
+      "end": 0.2609,
+      "direction": 0,
+      "scale": 1,
+      "name": "Variante FIA"
+    },
+    {
+      "number": 6,
+      "start": 0.2652,
+      "marker": 0.2736,
+      "end": 0.2841,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.322,
+      "marker": 0.3325,
+      "end": 0.3409,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 8,
+      "start": 0.3767,
+      "marker": 0.383,
+      "end": 0.3914,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.4588,
+      "marker": 0.5514,
+      "end": 0.5577,
+      "direction": 0,
+      "scale": 3,
+      "name": "Variante FIM"
+    },
+    {
+      "number": 10,
+      "start": 0.5682,
+      "marker": 0.5787,
+      "end": 0.5956,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.8481,
+      "marker": 0.8607,
+      "end": 0.8733,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.9112,
+      "marker": 0.926,
+      "end": 0.9744,
+      "direction": 1,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.64,
+  "pitexit": 0.9684
+}

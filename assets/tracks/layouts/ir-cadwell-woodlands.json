@@ -1,0 +1,42 @@
+{
+  "name": "Cadwell Park Circuit - Woodlands",
+  "country": "England",
+  "length": 1338,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.184604,
+      "end": 0.242152,
+      "marker": 0.213378
+    },
+    {
+      "number": 2,
+      "name": "Left-Right Before the Mountain",
+      "start": 0.284006,
+      "end": 0.411061,
+      "marker": 0.347534
+    },
+    {
+      "number": 3,
+      "name": "Hall's Bend",
+      "start": 0.4858,
+      "end": 0.658445,
+      "marker": 0.572123
+    },
+    {
+      "number": 4,
+      "name": "The Hairpin",
+      "start": 0.659193,
+      "end": 0.702541,
+      "marker": 0.680867
+    },
+    {
+      "number": 5,
+      "name": "Barn",
+      "start": 0.745142,
+      "end": 0.844544,
+      "marker": 0.794843
+    }
+  ]
+}

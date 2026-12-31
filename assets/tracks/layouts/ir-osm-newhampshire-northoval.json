@@ -1,0 +1,113 @@
+{
+  "name": "New Hampshire Motor Speedway - Road Course with North Oval",
+  "length": 2557.9,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0764,
+      "marker": 0.1176,
+      "end": 0.241,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 2,
+      "start": 0.3409,
+      "marker": 0.3488,
+      "end": 0.3938,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.4702,
+      "marker": 0.5192,
+      "end": 0.5858,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.5898,
+      "marker": 0.5976,
+      "end": 0.6074,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.6309,
+      "marker": 0.6368,
+      "end": 0.6544,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.6583,
+      "marker": 0.6681,
+      "end": 0.7132,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.7171,
+      "marker": 0.7347,
+      "end": 0.7524,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.7739,
+      "marker": 0.8033,
+      "end": 0.8072,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.8092,
+      "marker": 0.8151,
+      "end": 0.819,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.821,
+      "marker": 0.8288,
+      "end": 0.8484,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.8503,
+      "marker": 0.8601,
+      "end": 0.866,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.868,
+      "marker": 0.8739,
+      "end": 0.8817,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.8856,
+      "marker": 0.8915,
+      "end": 0.913,
+      "direction": 0,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.8745,
+  "pitexit": 0.1275
+}

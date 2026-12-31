@@ -1,0 +1,103 @@
+{
+  "name": "Red Bull Ring Spielberg - Moto",
+  "length": 4348.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0575,
+      "marker": 0.0667,
+      "end": 0.0725,
+      "direction": 1,
+      "scale": 1,
+      "name": "Niki Lauda Kurve"
+    },
+    {
+      "number": 2,
+      "start": 0.0748,
+      "marker": 0.0771,
+      "end": 0.0886,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.1806,
+      "marker": 0.184,
+      "end": 0.1875,
+      "direction": 1,
+      "scale": 1,
+      "name": "Moto GP chicane"
+    },
+    {
+      "number": 4,
+      "start": 0.1886,
+      "marker": 0.1921,
+      "end": 0.1955,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2772,
+      "marker": 0.2841,
+      "end": 0.291,
+      "direction": 1,
+      "scale": 1,
+      "name": "Remus"
+    },
+    {
+      "number": 6,
+      "start": 0.4623,
+      "marker": 0.4692,
+      "end": 0.5348,
+      "direction": 1,
+      "scale": 1,
+      "name": "Schlossgold"
+    },
+    {
+      "number": 7,
+      "start": 0.5705,
+      "marker": 0.5981,
+      "end": 0.613,
+      "direction": 0,
+      "scale": 3,
+      "name": "Rauch"
+    },
+    {
+      "number": 8,
+      "start": 0.6441,
+      "marker": 0.674,
+      "end": 0.6809,
+      "direction": 0,
+      "scale": 3,
+      "name": "Würth Kurve"
+    },
+    {
+      "number": 9,
+      "start": 0.6843,
+      "marker": 0.6912,
+      "end": 0.7234,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.8212,
+      "marker": 0.8258,
+      "end": 0.8442,
+      "direction": 1,
+      "scale": 3,
+      "name": "Rindt"
+    },
+    {
+      "number": 11,
+      "start": 0.8741,
+      "marker": 0.8798,
+      "end": 0.8994,
+      "direction": 1,
+      "scale": 1,
+      "name": "Red Bull Mobile"
+    }
+  ]
+}

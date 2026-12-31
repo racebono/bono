@@ -1,0 +1,56 @@
+{
+  "name": "Mantorp Park - Long Circuit",
+  "length": 3100.7,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0581,
+      "end": 0.1226,
+      "marker": 0.0903,
+      "number": 1
+    },
+    {
+      "start": 0.1451,
+      "end": 0.2096,
+      "marker": 0.1774,
+      "number": 2
+    },
+    {
+      "start": 0.2419,
+      "end": 0.2677,
+      "marker": 0.2548,
+      "number": 3
+    },
+    {
+      "start": 0.2903,
+      "end": 0.3257,
+      "marker": 0.308,
+      "number": 4,
+      "name": "The Chicane"
+    },
+    {
+      "start": 0.6128,
+      "end": 0.6708,
+      "marker": 0.6418,
+      "number": 5
+    },
+    {
+      "start": 0.7514,
+      "end": 0.7869,
+      "marker": 0.7692,
+      "number": 6
+    },
+    {
+      "start": 0.8192,
+      "end": 0.8417,
+      "marker": 0.8305,
+      "number": 7
+    },
+    {
+      "start": 0.9127,
+      "end": 0.9385,
+      "marker": 0.9256,
+      "number": 8
+    }
+  ]
+}

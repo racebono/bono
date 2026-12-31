@@ -1,0 +1,43 @@
+{
+  "name": "Oran Park Raceway - South",
+  "country": "Australia",
+  "length": 1639,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 3,
+      "name": "Man",
+      "start": 0.194631,
+      "end": 0.302013,
+      "marker": 0.248322
+    },
+    {
+      "number": 4,
+      "name": "Foster's Dip",
+      "start": 0.327639,
+      "end": 0.424649,
+      "marker": 0.376144
+    },
+    {
+      "number": 5,
+      "name": "Momo",
+      "start": 0.461257,
+      "end": 0.546675,
+      "marker": 0.503966
+    },
+    {
+      "number": 6,
+      "name": "O'Brien Aluminium Dogleg",
+      "start": 0.594875,
+      "end": 0.698597,
+      "marker": 0.646736
+    },
+    {
+      "number": 7,
+      "name": "Recaro",
+      "start": 0.75961,
+      "end": 0.85723,
+      "marker": 0.80842
+    }
+  ]
+}

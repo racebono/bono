@@ -1,0 +1,103 @@
+{
+  "name": "Road America - Bend",
+  "country": "USA",
+  "length": 6463,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.083553,
+      "end": 0.119913,
+      "marker": 0.101733
+    },
+    {
+      "number": 2,
+      "start": 0.158595,
+      "end": 0.18954,
+      "marker": 0.174068
+    },
+    {
+      "number": 3,
+      "name": "Moraine Sweep",
+      "start": 0.241374,
+      "end": 0.338852,
+      "marker": 0.290113
+    },
+    {
+      "number": 5,
+      "start": 0.340399,
+      "end": 0.371345,
+      "marker": 0.355872
+    },
+    {
+      "number": 6,
+      "start": 0.390685,
+      "end": 0.413121,
+      "marker": 0.401903
+    },
+    {
+      "number": 7,
+      "start": 0.429367,
+      "end": 0.452576,
+      "marker": 0.440972
+    },
+    {
+      "number": 8,
+      "start": 0.488937,
+      "end": 0.513693,
+      "marker": 0.501315
+    },
+    {
+      "name": "The Carousel",
+      "start": 0.524524,
+      "end": 0.603435,
+      "marker": 0.56398
+    },
+    {
+      "number": 9,
+      "name": "West Bend",
+      "start": 0.622002,
+      "end": 0.657589,
+      "marker": 0.639796
+    },
+    {
+      "number": 10,
+      "name": "Canada Corner",
+      "start": 0.782918,
+      "end": 0.807674,
+      "marker": 0.795296
+    },
+    {
+      "number": 11,
+      "name": "Thunder Valley",
+      "start": 0.810769,
+      "end": 0.835525,
+      "marker": 0.823147
+    },
+    {
+      "number": 12,
+      "name": "Bill Mitchell Bend",
+      "start": 0.837073,
+      "end": 0.860282,
+      "marker": 0.848677
+    },
+    {
+      "number": 14,
+      "start": 0.879622,
+      "end": 0.915983,
+      "marker": 0.897803
+    }
+  ],
+  "straight": [
+    {
+      "name": "Kettle Bottoms",
+      "start": 0.704007,
+      "end": 0.711744
+    },
+    {
+      "name": "Road America Straight",
+      "start": 0.943834,
+      "end": 0.953118
+    }
+  ]
+}

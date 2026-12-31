@@ -1,0 +1,128 @@
+{
+  "name": "Circuit Paul Ricard - East - No Chicane",
+  "length": 3732.3,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1662,
+      "marker": 0.1849,
+      "end": 0.1903,
+      "direction": 0,
+      "scale": 3,
+      "name": "S de la Verrerie"
+    },
+    {
+      "number": 2,
+      "start": 0.193,
+      "marker": 0.1957,
+      "end": 0.1983,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.1997,
+      "marker": 0.2037,
+      "end": 0.2117,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.2158,
+      "marker": 0.2198,
+      "end": 0.2238,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.2828,
+      "marker": 0.2908,
+      "end": 0.2975,
+      "direction": 1,
+      "scale": 4,
+      "name": "Pinede"
+    },
+    {
+      "number": 6,
+      "start": 0.3592,
+      "marker": 0.3645,
+      "end": 0.3699,
+      "direction": 1,
+      "scale": 2,
+      "name": "Chicane Nord"
+    },
+    {
+      "number": 7,
+      "start": 0.3726,
+      "marker": 0.386,
+      "end": 0.3953,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.3967,
+      "marker": 0.4007,
+      "end": 0.4047,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.6192,
+      "marker": 0.6473,
+      "end": 0.6714,
+      "direction": 1,
+      "scale": 4,
+      "name": "Courbe de Signes"
+    },
+    {
+      "number": 10,
+      "start": 0.6848,
+      "marker": 0.6929,
+      "end": 0.7183,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.721,
+      "marker": 0.7371,
+      "end": 0.7518,
+      "direction": 0,
+      "scale": 2,
+      "name": "Virage de Bendor"
+    },
+    {
+      "number": 12,
+      "start": 0.7559,
+      "marker": 0.7693,
+      "end": 0.8403,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 13,
+      "start": 0.8456,
+      "marker": 0.8872,
+      "end": 0.8939,
+      "direction": 0,
+      "scale": 2,
+      "name": "Virage du Lac"
+    },
+    {
+      "number": 14,
+      "start": 0.906,
+      "marker": 0.914,
+      "end": 0.922,
+      "direction": 1,
+      "scale": 1,
+      "name": "Virage du Pont"
+    }
+  ],
+  "pitentry": 0.8727,
+  "pitexit": 0.1314
+}

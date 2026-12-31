@@ -1,0 +1,47 @@
+{
+  "name": "Circuit Zandvoort - Oostelijk",
+  "length": 1384.7,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9937,
+      "marker": 0.0293,
+      "end": 0.0506,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.0748,
+      "marker": 0.1104,
+      "end": 0.1318,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.203,
+      "marker": 0.3383,
+      "end": 0.3668,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.5022,
+      "marker": 0.6838,
+      "end": 0.7479,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.7728,
+      "marker": 0.869,
+      "end": 0.9189,
+      "direction": 0,
+      "scale": 2
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "name": "Stafford Motor Speedway - Full Course",
+  "country": "USA",
+  "length": 804,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099502,
+      "end": 0.248756,
+      "marker": 0.174129
+    },
+    {
+      "number": 2,
+      "start": 0.25,
+      "end": 0.39801,
+      "marker": 0.324005
+    },
+    {
+      "number": 3,
+      "start": 0.597015,
+      "end": 0.746269,
+      "marker": 0.671642
+    },
+    {
+      "number": 4,
+      "start": 0.747512,
+      "end": 0.895522,
+      "marker": 0.821517
+    }
+  ]
+}

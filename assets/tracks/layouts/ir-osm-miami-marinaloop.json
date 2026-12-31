@@ -1,0 +1,135 @@
+{
+  "name": "Miami International Autodrome - Marina Loop",
+  "length": 3930.3,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0959,
+      "marker": 0.1023,
+      "end": 0.1254,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.1305,
+      "marker": 0.1471,
+      "end": 0.1625,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.1689,
+      "marker": 0.2418,
+      "end": 0.2495,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.2546,
+      "marker": 0.2623,
+      "end": 0.2699,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 5,
+      "start": 0.3684,
+      "marker": 0.3723,
+      "end": 0.3851,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.4861,
+      "marker": 0.4925,
+      "end": 0.4976,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.5002,
+      "marker": 0.504,
+      "end": 0.5104,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.5156,
+      "marker": 0.522,
+      "end": 0.5322,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.5655,
+      "marker": 0.5693,
+      "end": 0.5757,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.5795,
+      "marker": 0.5834,
+      "end": 0.591,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 11,
+      "start": 0.6166,
+      "marker": 0.6269,
+      "end": 0.6371,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.7689,
+      "marker": 0.7765,
+      "end": 0.7842,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.7868,
+      "marker": 0.7944,
+      "end": 0.7983,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 14,
+      "start": 0.9083,
+      "marker": 0.916,
+      "end": 0.9262,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 15,
+      "start": 0.9326,
+      "marker": 0.9416,
+      "end": 0.9505,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 16,
+      "start": 0.9531,
+      "marker": 0.9569,
+      "end": 0.0375,
+      "direction": 1,
+      "scale": 3
+    }
+  ]
+}

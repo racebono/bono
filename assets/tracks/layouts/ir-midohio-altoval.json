@@ -1,0 +1,39 @@
+{
+  "name": "Mid-Ohio Sports Car Course - Alt Oval",
+  "country": "USA",
+  "length": 792,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099747,
+      "end": 0.248737,
+      "marker": 0.174242
+    },
+    {
+      "number": 2,
+      "start": 0.25,
+      "end": 0.39899,
+      "marker": 0.324495
+    },
+    {
+      "number": 3,
+      "start": 0.598485,
+      "end": 0.747475,
+      "marker": 0.67298
+    },
+    {
+      "number": 4,
+      "start": 0.748737,
+      "end": 0.897727,
+      "marker": 0.823232
+    },
+    {
+      "number": 5,
+      "name": "The Kink",
+      "start": 0.934343,
+      "end": 0.996212,
+      "marker": 0.965278
+    }
+  ]
+}

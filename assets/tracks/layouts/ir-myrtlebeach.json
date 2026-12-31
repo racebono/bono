@@ -1,0 +1,32 @@
+{
+  "name": "Myrtle Beach Speedway",
+  "country": "USA",
+  "length": 826,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100484,
+      "end": 0.250605,
+      "marker": 0.175545
+    },
+    {
+      "number": 2,
+      "start": 0.251816,
+      "end": 0.401937,
+      "marker": 0.326877
+    },
+    {
+      "number": 3,
+      "start": 0.602906,
+      "end": 0.753027,
+      "marker": 0.677966
+    },
+    {
+      "number": 4,
+      "start": 0.754237,
+      "end": 0.904358,
+      "marker": 0.829298
+    }
+  ]
+}

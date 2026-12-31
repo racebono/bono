@@ -1,0 +1,76 @@
+{
+  "name": "Motorsport Arena Oschersleben - B Course",
+  "length": 2387.8,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1444,
+      "marker": 0.1568,
+      "end": 0.1691,
+      "direction": 0,
+      "scale": 2,
+      "name": "Variante"
+    },
+    {
+      "number": 2,
+      "start": 0.1733,
+      "marker": 0.198,
+      "end": 0.2681,
+      "direction": 1,
+      "scale": 2,
+      "name": "Hotelkurve"
+    },
+    {
+      "number": 3,
+      "start": 0.3671,
+      "marker": 0.3816,
+      "end": 0.4352,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.4682,
+      "marker": 0.4785,
+      "end": 0.5156,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.5961,
+      "marker": 0.6085,
+      "end": 0.625,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.6415,
+      "marker": 0.6538,
+      "end": 0.6662,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.7467,
+      "marker": 0.7611,
+      "end": 0.7755,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.8271,
+      "marker": 0.856,
+      "end": 0.8704,
+      "direction": 1,
+      "scale": 2,
+      "name": "Zeppelin-Kurve"
+    }
+  ],
+  "pitentry": 0.8,
+  "pitexit": 0.2021
+}

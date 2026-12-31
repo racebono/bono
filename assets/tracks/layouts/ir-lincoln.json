@@ -1,0 +1,32 @@
+{
+  "name": "Lincoln Speedway",
+  "country": "USA",
+  "length": 566,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100707,
+      "end": 0.250883,
+      "marker": 0.175795
+    },
+    {
+      "number": 2,
+      "start": 0.25265,
+      "end": 0.402827,
+      "marker": 0.327739
+    },
+    {
+      "number": 3,
+      "start": 0.60424,
+      "end": 0.754417,
+      "marker": 0.679329
+    },
+    {
+      "number": 4,
+      "start": 0.756184,
+      "end": 0.90636,
+      "marker": 0.831272
+    }
+  ]
+}

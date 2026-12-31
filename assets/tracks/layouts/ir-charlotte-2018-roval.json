@@ -1,0 +1,82 @@
+{
+  "name": "Charlotte Motor Speedway - Roval - 2018",
+  "country": "USA",
+  "length": 3580,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.042989,
+      "end": 0.081451,
+      "marker": 0.06222
+    },
+    {
+      "number": 2,
+      "start": 0.103919,
+      "end": 0.133202,
+      "marker": 0.11856
+    },
+    {
+      "number": 3,
+      "start": 0.16669,
+      "end": 0.19419,
+      "marker": 0.18044
+    },
+    {
+      "number": 4,
+      "start": 0.197706,
+      "end": 0.229031,
+      "marker": 0.213368
+    },
+    {
+      "number": 5,
+      "start": 0.278276,
+      "end": 0.311446,
+      "marker": 0.294861
+    },
+    {
+      "number": 6,
+      "start": 0.32218,
+      "end": 0.355407,
+      "marker": 0.338793
+    },
+    {
+      "number": 7,
+      "start": 0.367105,
+      "end": 0.394239,
+      "marker": 0.380672
+    },
+    {
+      "number": 8,
+      "start": 0.407342,
+      "end": 0.439953,
+      "marker": 0.423648
+    },
+    {
+      "number": 9,
+      "start": 0.481365,
+      "end": 0.617655,
+      "marker": 0.54951
+    },
+    {
+      "number": 10,
+      "name": "The First Chicane",
+      "start": 0.678558,
+      "end": 0.728085,
+      "marker": 0.703321
+    },
+    {
+      "number": 11,
+      "start": 0.785843,
+      "end": 0.938241,
+      "marker": 0.862042
+    },
+    {
+      "number": 12,
+      "name": "The Second Chicane",
+      "start": 0.961111,
+      "end": 0.995185,
+      "marker": 0.978148
+    }
+  ]
+}

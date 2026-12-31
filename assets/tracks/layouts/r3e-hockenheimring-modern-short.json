@@ -1,0 +1,76 @@
+{
+  "name": "Hockenheimring - Modern - Short",
+  "length": 2583.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0836,
+      "end": 0.1483,
+      "marker": 0.1159,
+      "number": 1
+    },
+    {
+      "start": 0.2164,
+      "end": 0.2807,
+      "marker": 0.2485,
+      "number": 2
+    },
+    {
+      "start": 0.2884,
+      "end": 0.3264,
+      "marker": 0.3074,
+      "number": 3
+    },
+    {
+      "start": 0.4022,
+      "end": 0.4475,
+      "marker": 0.4249,
+      "number": 4
+    },
+    {
+      "start": 0.4816,
+      "end": 0.5273,
+      "marker": 0.5044,
+      "number": 5
+    },
+    {
+      "start": 0.5652,
+      "end": 0.6407,
+      "marker": 0.603,
+      "number": 6,
+      "name": "Mobil 1 Kurve"
+    },
+    {
+      "start": 0.6709,
+      "end": 0.7317,
+      "marker": 0.7013,
+      "number": 7,
+      "name": "Sachskurve"
+    },
+    {
+      "start": 0.7507,
+      "end": 0.777,
+      "marker": 0.7639,
+      "number": 8
+    },
+    {
+      "start": 0.7998,
+      "end": 0.8142,
+      "marker": 0.807,
+      "number": 9
+    },
+    {
+      "start": 0.8463,
+      "end": 0.8517,
+      "marker": 0.849,
+      "number": 10
+    },
+    {
+      "start": 0.8521,
+      "end": 0.9477,
+      "marker": 0.8999,
+      "number": 11,
+      "name": "Südkurve"
+    }
+  ]
+}

@@ -1,0 +1,137 @@
+{
+  "name": "Autódromo Hermanos Rodríguez - EV Circuit",
+  "length": 2545.6,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1404,
+      "marker": 0.1462,
+      "end": 0.152,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1654,
+      "marker": 0.2347,
+      "end": 0.2405,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.2443,
+      "marker": 0.2597,
+      "end": 0.277,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.3155,
+      "marker": 0.327,
+      "end": 0.3386,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.3424,
+      "marker": 0.3636,
+      "end": 0.3693,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.3732,
+      "marker": 0.3828,
+      "end": 0.3963,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.4367,
+      "marker": 0.454,
+      "end": 0.4675,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 8,
+      "start": 0.5002,
+      "marker": 0.5079,
+      "end": 0.5136,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.5155,
+      "marker": 0.5213,
+      "end": 0.5309,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.5329,
+      "marker": 0.5367,
+      "end": 0.5559,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.606,
+      "marker": 0.6137,
+      "end": 0.6252,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.6733,
+      "marker": 0.6848,
+      "end": 0.6964,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.7002,
+      "marker": 0.7079,
+      "end": 0.7118,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 14,
+      "start": 0.7137,
+      "marker": 0.7214,
+      "end": 0.7348,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 15,
+      "start": 0.7406,
+      "marker": 0.7483,
+      "end": 0.7733,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 16,
+      "start": 0.7829,
+      "marker": 0.7926,
+      "end": 0.9753,
+      "direction": 1,
+      "scale": 1
+    }
+  ],
+  "pitentry": 0.9096,
+  "pitexit": 0.1385
+}

@@ -1,0 +1,103 @@
+{
+  "name": "Autodromo Nazionale Monza (Curva Grande)",
+  "country": "IT",
+  "length": 5750,
+  "pitentry": 0.9567,
+  "pitexit": 0.0853,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Curva Grande",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.2166,
+      "marker": 0.2244,
+      "end": 0.2722
+    },
+    {
+      "number": 2,
+      "name": "Variante della Roggia",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.3627,
+      "marker": 0.3661,
+      "end": 0.3696
+    },
+    {
+      "number": 3,
+      "name": "Variante della Roggia",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.3705,
+      "marker": 0.374,
+      "end": 0.3774
+    },
+    {
+      "number": 4,
+      "name": "Lesmo 1",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.4252,
+      "marker": 0.4313,
+      "end": 0.4513
+    },
+    {
+      "number": 5,
+      "name": "Lesmo 2",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.4887,
+      "marker": 0.4939,
+      "end": 0.5
+    },
+    {
+      "number": 6,
+      "name": "Variante Ascari",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.6756,
+      "marker": 0.68,
+      "end": 0.6852
+    },
+    {
+      "number": 7,
+      "name": "Variante Ascari",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.6878,
+      "marker": 0.7026,
+      "end": 0.7078
+    },
+    {
+      "number": 8,
+      "name": "Variante Ascari",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.7095,
+      "marker": 0.713,
+      "end": 0.7182
+    },
+    {
+      "number": 9,
+      "name": "Curva Alboreto",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.8816,
+      "marker": 0.886,
+      "end": 0.9529
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9529,
+      "end": 0.2166
+    },
+    {
+      "name": "Serraglio",
+      "start": 0.5,
+      "end": 0.6756
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "name": "[Legacy] Michigan International Speedway - 2009",
+  "country": "USA",
+  "length": 3221,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099969,
+      "end": 0.249922,
+      "marker": 0.174946
+    },
+    {
+      "number": 2,
+      "start": 0.250233,
+      "end": 0.399876,
+      "marker": 0.325054
+    },
+    {
+      "number": 3,
+      "start": 0.599814,
+      "end": 0.749767,
+      "marker": 0.67479
+    },
+    {
+      "number": 4,
+      "start": 0.750078,
+      "end": 0.899721,
+      "marker": 0.824899
+    },
+    {
+      "number": 5,
+      "name": "Tri-Oval",
+      "start": 0.955914,
+      "end": 0.999379,
+      "marker": 0.977647
+    }
+  ]
+}

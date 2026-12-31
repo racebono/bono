@@ -1,0 +1,32 @@
+{
+  "name": "Indianapolis Motor Speedway - Open Wheel Oval",
+  "country": "USA",
+  "length": 4041,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.061866,
+      "end": 0.173224,
+      "marker": 0.117545
+    },
+    {
+      "number": 2,
+      "start": 0.230141,
+      "end": 0.3415,
+      "marker": 0.28582
+    },
+    {
+      "number": 3,
+      "start": 0.569166,
+      "end": 0.680525,
+      "marker": 0.624845
+    },
+    {
+      "number": 4,
+      "start": 0.726553,
+      "end": 0.837911,
+      "marker": 0.782232
+    }
+  ]
+}

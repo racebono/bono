@@ -1,0 +1,32 @@
+{
+  "name": "The Dirt Track at Charlotte",
+  "country": "USA",
+  "length": 621,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099839,
+      "end": 0.249597,
+      "marker": 0.174718
+    },
+    {
+      "number": 2,
+      "start": 0.251208,
+      "end": 0.399356,
+      "marker": 0.325282
+    },
+    {
+      "number": 3,
+      "start": 0.599034,
+      "end": 0.748792,
+      "marker": 0.673913
+    },
+    {
+      "number": 4,
+      "start": 0.750403,
+      "end": 0.898551,
+      "marker": 0.824477
+    }
+  ]
+}

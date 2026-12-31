@@ -1,0 +1,302 @@
+{
+  "name": "Nürburgring - Nordschleife - NLS",
+  "length": 24321.3,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0247,
+      "end": 0.0282,
+      "marker": 0.0265,
+      "number": 1
+    },
+    {
+      "start": 0.0309,
+      "end": 0.0383,
+      "marker": 0.0346,
+      "number": 2
+    },
+    {
+      "start": 0.0424,
+      "end": 0.0452,
+      "marker": 0.0438,
+      "number": 3
+    },
+    {
+      "start": 0.0473,
+      "end": 0.0514,
+      "marker": 0.0494,
+      "number": 4
+    },
+    {
+      "start": 0.0632,
+      "end": 0.069,
+      "marker": 0.0661,
+      "number": 5
+    },
+    {
+      "start": 0.0751,
+      "end": 0.0792,
+      "marker": 0.0771,
+      "number": 6
+    },
+    {
+      "start": 0.0823,
+      "end": 0.0894,
+      "marker": 0.0858,
+      "number": 7,
+      "name": "Warsteiner-Kurve"
+    },
+    {
+      "start": 0.1214,
+      "end": 0.1278,
+      "marker": 0.1246,
+      "number": 8,
+      "name": "The Chicane"
+    },
+    {
+      "start": 0.1324,
+      "end": 0.1459,
+      "marker": 0.1391,
+      "number": 9,
+      "name": "Nordkurve"
+    },
+    {
+      "start": 0.1557,
+      "end": 0.1615,
+      "marker": 0.1586,
+      "number": 10,
+      "name": "Hatzenbachbogen"
+    },
+    {
+      "start": 0.1715,
+      "end": 0.1898,
+      "marker": 0.1807,
+      "number": 11,
+      "name": "Hatzenbach"
+    },
+    {
+      "start": 0.1938,
+      "end": 0.2021,
+      "marker": 0.198,
+      "number": 12,
+      "name": "Hocheichen"
+    },
+    {
+      "start": 0.2112,
+      "end": 0.2175,
+      "marker": 0.2143,
+      "number": 13,
+      "name": "Quiddelbacher Höhe"
+    },
+    {
+      "start": 0.2208,
+      "end": 0.2372,
+      "marker": 0.229,
+      "number": 14,
+      "name": "Flugplatz"
+    },
+    {
+      "start": 0.2763,
+      "end": 0.2858,
+      "marker": 0.2811,
+      "number": 15,
+      "name": "Schwedenkreuz"
+    },
+    {
+      "start": 0.2907,
+      "end": 0.2987,
+      "marker": 0.2947,
+      "number": 16,
+      "name": "Aremberg"
+    },
+    {
+      "start": 0.327,
+      "end": 0.3388,
+      "marker": 0.3329,
+      "number": 17,
+      "name": "Fuchsröhre"
+    },
+    {
+      "start": 0.3416,
+      "end": 0.3557,
+      "marker": 0.3487,
+      "number": 18,
+      "name": "Adenauer Forst"
+    },
+    {
+      "start": 0.3778,
+      "end": 0.392,
+      "marker": 0.3849,
+      "number": 19,
+      "name": "Metzgesfeld"
+    },
+    {
+      "start": 0.3984,
+      "end": 0.4043,
+      "marker": 0.4013,
+      "number": 20,
+      "name": "Kallenhard"
+    },
+    {
+      "start": 0.4196,
+      "end": 0.4299,
+      "marker": 0.4247,
+      "number": 21,
+      "name": "Spiegelkurve"
+    },
+    {
+      "start": 0.4346,
+      "end": 0.4418,
+      "marker": 0.4382,
+      "number": 22,
+      "name": "Wehrseifen"
+    },
+    {
+      "start": 0.4583,
+      "end": 0.4661,
+      "marker": 0.4622,
+      "number": 23,
+      "name": "Breidscheid"
+    },
+    {
+      "start": 0.4676,
+      "end": 0.4717,
+      "marker": 0.4697,
+      "number": 24,
+      "name": "Ex-Mühle"
+    },
+    {
+      "start": 0.4989,
+      "end": 0.5079,
+      "marker": 0.5034,
+      "number": 25,
+      "name": "Bergwerk"
+    },
+    {
+      "start": 0.5571,
+      "end": 0.5746,
+      "marker": 0.5658,
+      "number": 26,
+      "name": "Kesselchen"
+    },
+    {
+      "start": 0.5787,
+      "end": 0.59,
+      "marker": 0.5843,
+      "number": 27,
+      "name": "Klostertal"
+    },
+    {
+      "start": 0.6265,
+      "end": 0.6339,
+      "marker": 0.6302,
+      "number": 28,
+      "name": "Karussell"
+    },
+    {
+      "start": 0.662,
+      "end": 0.6726,
+      "marker": 0.6673,
+      "number": 29,
+      "name": "Hohe Acht"
+    },
+    {
+      "start": 0.6809,
+      "end": 0.6934,
+      "marker": 0.6871,
+      "number": 30,
+      "name": "Hedwigshöhe"
+    },
+    {
+      "start": 0.6985,
+      "end": 0.7072,
+      "marker": 0.7028,
+      "number": 31,
+      "name": "Wippermann"
+    },
+    {
+      "start": 0.7089,
+      "end": 0.7175,
+      "marker": 0.7132,
+      "number": 32,
+      "name": "Eschbach"
+    },
+    {
+      "start": 0.7228,
+      "end": 0.7318,
+      "marker": 0.7273,
+      "number": 33,
+      "name": "Brünnchen"
+    },
+    {
+      "start": 0.7365,
+      "end": 0.7416,
+      "marker": 0.739,
+      "number": 34,
+      "name": "Eiskurve"
+    },
+    {
+      "start": 0.751,
+      "end": 0.7677,
+      "marker": 0.7593,
+      "number": 35,
+      "name": "Pflanzgarten 1"
+    },
+    {
+      "start": 0.7778,
+      "end": 0.7835,
+      "marker": 0.7807,
+      "number": 36,
+      "name": "Pflanzgarten 2"
+    },
+    {
+      "start": 0.7897,
+      "end": 0.7997,
+      "marker": 0.7947,
+      "number": 37,
+      "name": "Stefan Bellof-S"
+    },
+    {
+      "start": 0.8186,
+      "end": 0.8237,
+      "marker": 0.8212,
+      "number": 38,
+      "name": "Schwalbenschwanz"
+    },
+    {
+      "start": 0.8281,
+      "end": 0.8336,
+      "marker": 0.8308,
+      "number": 39,
+      "name": "Kleines Karussell"
+    },
+    {
+      "start": 0.8435,
+      "end": 0.8611,
+      "marker": 0.8523,
+      "number": 40,
+      "name": "Galgenkopf"
+    },
+    {
+      "start": 0.9417,
+      "end": 0.9535,
+      "marker": 0.9476,
+      "number": 41,
+      "name": "Antoniusbuche"
+    },
+    {
+      "start": 0.9593,
+      "end": 0.9701,
+      "marker": 0.9647,
+      "number": 42,
+      "name": "Tiergarten"
+    }
+  ],
+  "straight": [
+    {
+      "name": "Döttinger Höhe",
+      "start": 0.8648,
+      "end": 0.9326
+    }
+  ]
+}

@@ -1,0 +1,74 @@
+{
+  "name": "Motorsport Arena Oschersleben - C Course",
+  "length": 1067.5,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9888,
+      "marker": 0.0111,
+      "end": 0.0824,
+      "direction": 1,
+      "scale": 1,
+      "name": "Variante"
+    },
+    {
+      "number": 2,
+      "start": 0.1203,
+      "marker": 0.147,
+      "end": 0.1782,
+      "direction": 0,
+      "scale": 3,
+      "name": "Triple"
+    },
+    {
+      "number": 3,
+      "start": 0.2227,
+      "marker": 0.2405,
+      "end": 0.2673,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.3162,
+      "marker": 0.3385,
+      "end": 0.3519,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.3608,
+      "marker": 0.4053,
+      "end": 0.539,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.6503,
+      "marker": 0.6726,
+      "end": 0.686,
+      "direction": 1,
+      "scale": 2,
+      "name": "Schikane"
+    },
+    {
+      "number": 7,
+      "start": 0.6949,
+      "marker": 0.7082,
+      "end": 0.726,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.7305,
+      "marker": 0.7572,
+      "end": 0.8597,
+      "direction": 1,
+      "scale": 3
+    }
+  ]
+}

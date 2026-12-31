@@ -1,0 +1,32 @@
+{
+  "name": "Irwindale Speedway - Outer",
+  "country": "USA",
+  "length": 752,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099734,
+      "end": 0.24867,
+      "marker": 0.174202
+    },
+    {
+      "number": 2,
+      "start": 0.25,
+      "end": 0.398936,
+      "marker": 0.324468
+    },
+    {
+      "number": 3,
+      "start": 0.598404,
+      "end": 0.74734,
+      "marker": 0.672872
+    },
+    {
+      "number": 4,
+      "start": 0.74867,
+      "end": 0.897606,
+      "marker": 0.823138
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "name": "The Milwaukee Mile - Oval",
+  "country": "USA",
+  "length": 1614,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.061958,
+      "end": 0.22057,
+      "marker": 0.141264
+    },
+    {
+      "number": 2,
+      "start": 0.22119,
+      "end": 0.371747,
+      "marker": 0.296468
+    },
+    {
+      "number": 3,
+      "start": 0.568154,
+      "end": 0.716853,
+      "marker": 0.642503
+    },
+    {
+      "number": 4,
+      "start": 0.717472,
+      "end": 0.859356,
+      "marker": 0.788414
+    }
+  ]
+}

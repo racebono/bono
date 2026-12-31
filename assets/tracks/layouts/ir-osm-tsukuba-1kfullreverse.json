@@ -1,0 +1,71 @@
+{
+  "name": "Tsukuba Circuit - 1000 Full Reverse",
+  "length": 999,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9944,
+      "marker": 0.0045,
+      "end": 0.0603,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.1471,
+      "marker": 0.208,
+      "end": 0.2232,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.2486,
+      "marker": 0.3044,
+      "end": 0.3247,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.3348,
+      "marker": 0.3754,
+      "end": 0.4008,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.4566,
+      "marker": 0.4769,
+      "end": 0.5327,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.5428,
+      "marker": 0.6139,
+      "end": 0.6545,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.7255,
+      "marker": 0.8929,
+      "end": 0.9538,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.9589,
+      "marker": 0.9741,
+      "end": 0.9893,
+      "direction": 1,
+      "scale": 1
+    }
+  ]
+}

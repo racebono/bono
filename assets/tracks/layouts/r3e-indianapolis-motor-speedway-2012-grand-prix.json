@@ -1,0 +1,103 @@
+{
+  "name": "Indianapolis Motor Speedway - 2012 - Grand Prix",
+  "length": 4192.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.1324,
+      "end": 0.1622,
+      "marker": 0.1473,
+      "number": 1
+    },
+    {
+      "start": 0.1622,
+      "end": 0.1861,
+      "marker": 0.1741,
+      "number": 2
+    },
+    {
+      "start": 0.1873,
+      "end": 0.229,
+      "marker": 0.2082,
+      "number": 3
+    },
+    {
+      "start": 0.229,
+      "end": 0.2719,
+      "marker": 0.2505,
+      "number": 4
+    },
+    {
+      "start": 0.2839,
+      "end": 0.3137,
+      "marker": 0.2988,
+      "number": 5
+    },
+    {
+      "start": 0.328,
+      "end": 0.3853,
+      "marker": 0.3567,
+      "number": 6
+    },
+    {
+      "start": 0.3853,
+      "end": 0.421,
+      "marker": 0.4032,
+      "number": 7
+    },
+    {
+      "start": 0.5344,
+      "end": 0.5642,
+      "marker": 0.5493,
+      "number": 8
+    },
+    {
+      "start": 0.5642,
+      "end": 0.5904,
+      "marker": 0.5773,
+      "number": 9
+    },
+    {
+      "start": 0.5904,
+      "end": 0.6059,
+      "marker": 0.5981,
+      "number": 10
+    },
+    {
+      "start": 0.6178,
+      "end": 0.6584,
+      "marker": 0.6381,
+      "number": 11
+    },
+    {
+      "start": 0.6751,
+      "end": 0.761,
+      "marker": 0.7181,
+      "number": 12
+    },
+    {
+      "start": 0.7753,
+      "end": 0.8027,
+      "marker": 0.789,
+      "number": 13
+    },
+    {
+      "start": 0.8027,
+      "end": 0.8182,
+      "marker": 0.8105,
+      "number": 14
+    },
+    {
+      "start": 0.823,
+      "end": 0.8433,
+      "marker": 0.8332,
+      "number": 15
+    },
+    {
+      "start": 0.854,
+      "end": 0.9375,
+      "marker": 0.8958,
+      "number": 16
+    }
+  ]
+}

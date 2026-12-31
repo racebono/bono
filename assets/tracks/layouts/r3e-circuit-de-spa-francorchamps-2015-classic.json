@@ -1,0 +1,97 @@
+{
+  "name": "Circuit de Spa-Francorchamps - 2015 - Classic",
+  "length": 7004.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0293,
+      "end": 0.065,
+      "marker": 0.0471,
+      "number": 1,
+      "name": "Eau Rouge"
+    },
+    {
+      "start": 0.0651,
+      "end": 0.0857,
+      "marker": 0.0754,
+      "number": 2,
+      "name": "Raidillon"
+    },
+    {
+      "start": 0.2249,
+      "end": 0.2541,
+      "marker": 0.2395,
+      "number": 3,
+      "name": "Les Combes"
+    },
+    {
+      "start": 0.2599,
+      "end": 0.277,
+      "marker": 0.2685,
+      "number": 4,
+      "name": "Malmedy"
+    },
+    {
+      "start": 0.3107,
+      "end": 0.3391,
+      "marker": 0.3249,
+      "number": 5,
+      "name": "Rivage"
+    },
+    {
+      "start": 0.3484,
+      "end": 0.3555,
+      "marker": 0.3519,
+      "number": 6,
+      "name": "Jacky Ickx"
+    },
+    {
+      "start": 0.4205,
+      "end": 0.4812,
+      "marker": 0.4508,
+      "number": 7,
+      "name": "Pouhon"
+    },
+    {
+      "start": 0.5168,
+      "end": 0.5632,
+      "marker": 0.54,
+      "number": 8,
+      "name": "Les Fagnes"
+    },
+    {
+      "start": 0.584,
+      "end": 0.6047,
+      "marker": 0.5943,
+      "number": 9
+    },
+    {
+      "start": 0.6125,
+      "end": 0.6382,
+      "marker": 0.6254,
+      "number": 10,
+      "name": "Stavelot"
+    },
+    {
+      "start": 0.7574,
+      "end": 0.7831,
+      "marker": 0.7702,
+      "number": 11,
+      "name": "Blanchimont"
+    },
+    {
+      "start": 0.831,
+      "end": 0.8666,
+      "marker": 0.8488,
+      "number": 12,
+      "name": "Bus Stop"
+    },
+    {
+      "start": 0.928,
+      "end": 0.9387,
+      "marker": 0.9334,
+      "number": 13,
+      "name": "La Source"
+    }
+  ]
+}

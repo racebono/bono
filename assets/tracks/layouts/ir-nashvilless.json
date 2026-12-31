@@ -1,0 +1,39 @@
+{
+  "name": "Nashville Superspeedway",
+  "country": "USA",
+  "length": 2093,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099857,
+      "end": 0.249403,
+      "marker": 0.17463
+    },
+    {
+      "number": 2,
+      "start": 0.249881,
+      "end": 0.399427,
+      "marker": 0.324654
+    },
+    {
+      "number": 3,
+      "start": 0.59914,
+      "end": 0.748686,
+      "marker": 0.673913
+    },
+    {
+      "number": 4,
+      "start": 0.749164,
+      "end": 0.89871,
+      "marker": 0.823937
+    },
+    {
+      "number": 5,
+      "name": "Tri-Oval",
+      "start": 0.943144,
+      "end": 0.994267,
+      "marker": 0.968705
+    }
+  ]
+}

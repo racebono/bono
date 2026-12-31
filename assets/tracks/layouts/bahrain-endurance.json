@@ -1,0 +1,220 @@
+{
+  "name": "Bahrain International Circuit (Endurance)",
+  "country": "BH",
+  "length": 6299,
+  "pitentry": 0.9683,
+  "pitexit": 0.0903,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Michael Schumacher",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.1111,
+      "marker": 0.1191,
+      "end": 0.1264
+    },
+    {
+      "number": 2,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.1264,
+      "marker": 0.1338,
+      "end": 0.1435
+    },
+    {
+      "number": 3,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.1435,
+      "marker": 0.1532,
+      "end": 0.1643
+    },
+    {
+      "number": 4,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.2334,
+      "marker": 0.2445,
+      "end": 0.2548
+    },
+    {
+      "number": 5,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.2548,
+      "marker": 0.2651,
+      "end": 0.2834
+    },
+    {
+      "number": 6,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.2834,
+      "marker": 0.3016,
+      "end": 0.3127
+    },
+    {
+      "number": 7,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.3127,
+      "marker": 0.3239,
+      "end": 0.329
+    },
+    {
+      "number": 8,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.329,
+      "marker": 0.3342,
+      "end": 0.3393
+    },
+    {
+      "number": 9,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.3393,
+      "marker": 0.3445,
+      "end": 0.3501
+    },
+    {
+      "number": 10,
+      "direction": 0,
+      "scale": 5,
+      "start": 0.3501,
+      "marker": 0.3556,
+      "end": 0.3635
+    },
+    {
+      "number": 11,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.3635,
+      "marker": 0.3715,
+      "end": 0.3802
+    },
+    {
+      "number": 12,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.3802,
+      "marker": 0.389,
+      "end": 0.3957
+    },
+    {
+      "number": 13,
+      "direction": 1,
+      "scale": 6,
+      "start": 0.3957,
+      "marker": 0.4024,
+      "end": 0.4067
+    },
+    {
+      "number": 14,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.4067,
+      "marker": 0.4207,
+      "end": 0.4302
+    },
+    {
+      "number": 15,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.4302,
+      "marker": 0.4398,
+      "end": 0.4477
+    },
+    {
+      "number": 16,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.4477,
+      "marker": 0.4556,
+      "end": 0.4667
+    },
+    {
+      "number": 17,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.4874,
+      "marker": 0.4985,
+      "end": 0.5096
+    },
+    {
+      "number": 18,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.5453,
+      "marker": 0.5564,
+      "end": 0.564
+    },
+    {
+      "number": 19,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.564,
+      "marker": 0.5715,
+      "end": 0.5826
+    },
+    {
+      "number": 20,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.6779,
+      "marker": 0.689,
+      "end": 0.716
+    },
+    {
+      "number": 21,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.716,
+      "marker": 0.743,
+      "end": 0.7541
+    },
+    {
+      "number": 22,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.7843,
+      "marker": 0.7954,
+      "end": 0.8065
+    },
+    {
+      "number": 23,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.9128,
+      "marker": 0.924,
+      "end": 0.9323
+    },
+    {
+      "number": 24,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.9323,
+      "marker": 0.9406,
+      "end": 0.9484
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9484,
+      "end": 0.1111
+    },
+    {
+      "name": "Inner Straight",
+      "start": 0.1643,
+      "end": 0.2334
+    },
+    {
+      "name": "Back Straight",
+      "start": 0.5826,
+      "end": 0.6779
+    }
+  ]
+}

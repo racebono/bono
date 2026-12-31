@@ -1,0 +1,85 @@
+{
+  "name": "CREDITAS Autodrom Brno - Grand Prix (Short Pit Entry)",
+  "length": 5401.3,
+  "source": "CrewChiefV4 (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "start": 0.0768,
+      "end": 0.1389,
+      "marker": 0.1079,
+      "number": 1
+    },
+    {
+      "start": 0.2573,
+      "end": 0.2851,
+      "marker": 0.2712,
+      "number": 2
+    },
+    {
+      "start": 0.2999,
+      "end": 0.324,
+      "marker": 0.312,
+      "number": 3
+    },
+    {
+      "start": 0.4045,
+      "end": 0.4277,
+      "marker": 0.4161,
+      "number": 4
+    },
+    {
+      "start": 0.4406,
+      "end": 0.4591,
+      "marker": 0.4498,
+      "number": 5
+    },
+    {
+      "start": 0.4721,
+      "end": 0.5036,
+      "marker": 0.4879,
+      "number": 6
+    },
+    {
+      "start": 0.5351,
+      "end": 0.5536,
+      "marker": 0.5444,
+      "number": 7
+    },
+    {
+      "start": 0.5647,
+      "end": 0.5906,
+      "marker": 0.5776,
+      "number": 8
+    },
+    {
+      "start": 0.685,
+      "end": 0.7183,
+      "marker": 0.7017,
+      "number": 9
+    },
+    {
+      "start": 0.7591,
+      "end": 0.7785,
+      "marker": 0.7688,
+      "number": 10
+    },
+    {
+      "start": 0.7868,
+      "end": 0.8072,
+      "marker": 0.797,
+      "number": 11
+    },
+    {
+      "start": 0.8979,
+      "end": 0.922,
+      "marker": 0.91,
+      "number": 12
+    },
+    {
+      "start": 0.9331,
+      "end": 0.9627,
+      "marker": 0.9479,
+      "number": 13
+    }
+  ]
+}

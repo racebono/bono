@@ -1,0 +1,104 @@
+{
+  "name": "Circuit de Barcelona Catalunya - Grand Prix",
+  "country": "Spain",
+  "length": 4574,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.16725,
+      "end": 0.191299,
+      "marker": 0.179274
+    },
+    {
+      "number": 2,
+      "start": 0.192392,
+      "end": 0.215348,
+      "marker": 0.20387
+    },
+    {
+      "number": 3,
+      "start": 0.224093,
+      "end": 0.325754,
+      "marker": 0.274923
+    },
+    {
+      "number": 4,
+      "start": 0.355269,
+      "end": 0.42195,
+      "marker": 0.38861
+    },
+    {
+      "number": 5,
+      "start": 0.448185,
+      "end": 0.480979,
+      "marker": 0.464582
+    },
+    {
+      "number": 6,
+      "start": 0.502842,
+      "end": 0.531264,
+      "marker": 0.517053
+    },
+    {
+      "number": 7,
+      "start": 0.543288,
+      "end": 0.562965,
+      "marker": 0.553126
+    },
+    {
+      "number": 8,
+      "start": 0.564058,
+      "end": 0.588107,
+      "marker": 0.576082
+    },
+    {
+      "number": 9,
+      "start": 0.612156,
+      "end": 0.656974,
+      "marker": 0.634565
+    },
+    {
+      "number": 10,
+      "start": 0.747704,
+      "end": 0.77066,
+      "marker": 0.759182
+    },
+    {
+      "number": 11,
+      "start": 0.780498,
+      "end": 0.794709,
+      "marker": 0.787604
+    },
+    {
+      "number": 12,
+      "start": 0.795802,
+      "end": 0.841714,
+      "marker": 0.818758
+    },
+    {
+      "number": 13,
+      "start": 0.86139,
+      "end": 0.884346,
+      "marker": 0.872868
+    },
+    {
+      "number": 14,
+      "start": 0.895278,
+      "end": 0.905116,
+      "marker": 0.900197
+    },
+    {
+      "number": 15,
+      "start": 0.906209,
+      "end": 0.921513,
+      "marker": 0.913861
+    },
+    {
+      "number": 16,
+      "start": 0.929165,
+      "end": 0.968518,
+      "marker": 0.948841
+    }
+  ]
+}

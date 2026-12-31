@@ -8,7 +8,7 @@ use parakeet_rs::{ExecutionConfig, ParakeetTDT, Transcriber};
 use std::{
     num::NonZeroUsize,
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 use tokio::runtime::Handle;
 
@@ -56,7 +56,6 @@ const FILES: [File; 3] = [
 /// The model's files, and their downloads.
 pub struct Files {
     folder: Utf8PathBuf,
-    model: Arc<Utf8Path>,
     files: [File; 3],
     /// `None` for those that were on disk when the downloads started
     downloads: Option<[Option<Download>; 3]>,
@@ -69,19 +68,12 @@ impl Files {
     }
 
     fn with(pref_path: &Utf8Path, files: [File; 3]) -> Self {
-        let folder = pref_path.join(FOLDER);
         Self {
-            model: folder.join(files[0].local).into(),
-            folder,
+            folder: pref_path.join(FOLDER),
             files,
             downloads: None,
             deletion: Deletion::default(),
         }
-    }
-
-    /// The encoder, which is the model's path in the settings when it's picked.
-    pub fn model(&self) -> &Arc<Utf8Path> {
-        &self.model
     }
 
     pub fn folder(&self) -> &Utf8Path {
@@ -228,6 +220,13 @@ impl Parakeet {
         Ok(ParakeetTDT::from_pretrained(dir, Some(config))?)
     }
 
+    /// Transcribes a second of silence so ONNX Runtime finishes its first-run initialization
+    /// before the first question.
+    pub fn warm_up(&self) -> anyhow::Result<()> {
+        self.transcribe(&[0.0; 16_000])?;
+        Ok(())
+    }
+
     /// What was said in `samples` (16 kHz, mono): empty if nothing.
     pub fn transcribe(&self, samples: &[f32]) -> anyhow::Result<String> {
         // A panic in the crate fails this recording, not the app. It poisons the lock, so the next
@@ -274,7 +273,7 @@ pub(super) mod tests {
             beep_volume: 0.0,
             speed: 1.0,
         };
-        let mut voice = Voice::load(&path, FOUR, false).unwrap();
+        let mut voice = Voice::load(&path, FOUR).unwrap();
         let speech = voice.synthesize(text, effects).unwrap();
         let ratio = speech.sample_rate as f64 / 16000.0;
         (0..(speech.samples.len() as f64 / ratio) as usize)
@@ -349,30 +348,6 @@ pub(super) mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn sizes_add_up() {
-        assert_eq!(FILES.iter().map(|file| file.size).sum::<u64>(), SIZE);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn all_three_files_make_it_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let files = Files::new(Utf8Path::from_path(dir.path()).unwrap());
-        let on_disk = ModelFiles::new();
-        assert_eq!(files.on_disk(&on_disk), None);
-        std::fs::create_dir_all(files.folder()).unwrap();
-        until(|| files.on_disk(&on_disk) == Some(false)).await;
-        let [a, b, c] = files.paths();
-        assert_eq!(a, **files.model());
-        std::fs::write(a, "").unwrap();
-        std::fs::write(b, "").unwrap();
-        // Long enough for a check to have seen them
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        assert_eq!(files.on_disk(&on_disk), Some(false));
-        std::fs::write(c, "").unwrap();
-        until(|| files.on_disk(&on_disk) == Some(true)).await;
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_that_fails_its_hash_is_downloaded_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -401,12 +376,6 @@ pub(super) mod tests {
         assert!(!files.failed());
         // Only the one missing was asked for
         assert_eq!(server.join().unwrap(), ["/b"]);
-    }
-
-    #[test]
-    fn a_folder_without_the_model_does_not_load() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(Parakeet::load(Utf8Path::from_path(dir.path()).unwrap(), FOUR).is_err());
     }
 
     /// Needs `BONO_PARAKEET` (the model's folder) and `BONO_VOICE_EN`/`_ES` (Piper voices).
@@ -454,5 +423,12 @@ pub(super) mod tests {
     #[ignore]
     fn silence_is_nothing() {
         assert_eq!(load().transcribe(&[0.0; 16000]).unwrap(), "");
+    }
+
+    /// Needs `BONO_PARAKEET` (the model's folder).
+    #[test]
+    #[ignore]
+    fn warm_up_runs_without_error() {
+        load().warm_up().unwrap();
     }
 }

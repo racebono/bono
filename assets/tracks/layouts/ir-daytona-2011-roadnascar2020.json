@@ -1,0 +1,95 @@
+{
+  "name": "Daytona International Speedway - NASCAR Road",
+  "country": "USA",
+  "length": 5699,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.042113,
+      "end": 0.100018,
+      "marker": 0.071065
+    },
+    {
+      "number": 2,
+      "start": 0.101772,
+      "end": 0.114055,
+      "marker": 0.107914
+    },
+    {
+      "number": 3,
+      "start": 0.11581,
+      "end": 0.131602,
+      "marker": 0.123706
+    },
+    {
+      "number": 4,
+      "name": "International Horseshoe",
+      "start": 0.152658,
+      "end": 0.193016,
+      "marker": 0.172837
+    },
+    {
+      "number": 5,
+      "name": "The Dogleg",
+      "start": 0.236884,
+      "end": 0.267591,
+      "marker": 0.252237
+    },
+    {
+      "number": 6,
+      "name": "West Horseshoe",
+      "start": 0.285138,
+      "end": 0.333392,
+      "marker": 0.309265
+    },
+    {
+      "number": 7,
+      "start": 0.359712,
+      "end": 0.394806,
+      "marker": 0.377259
+    },
+    {
+      "number": 8,
+      "name": "NASCAR 1",
+      "start": 0.407966,
+      "end": 0.481663,
+      "marker": 0.444815
+    },
+    {
+      "number": 9,
+      "name": "NASCAR 2",
+      "start": 0.483418,
+      "end": 0.555361,
+      "marker": 0.519389
+    },
+    {
+      "number": 10,
+      "name": "Bus Stop",
+      "start": 0.649237,
+      "end": 0.722934,
+      "marker": 0.686085
+    },
+    {
+      "number": 11,
+      "name": "NASCAR 3",
+      "start": 0.745745,
+      "end": 0.81681,
+      "marker": 0.781277
+    },
+    {
+      "number": 12,
+      "name": "NASCAR 4",
+      "start": 0.818565,
+      "end": 0.881734,
+      "marker": 0.850149
+    },
+    {
+      "number": 13,
+      "name": "NASCAR Chicane",
+      "start": 0.894894,
+      "end": 0.938761,
+      "marker": 0.916828
+    }
+  ]
+}

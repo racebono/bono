@@ -1,0 +1,110 @@
+{
+  "name": "Bilster Berg - Ostschleife",
+  "length": 2554.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1312,
+      "marker": 0.1468,
+      "end": 0.2154,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.2193,
+      "marker": 0.2389,
+      "end": 0.2467,
+      "direction": 0,
+      "scale": 4,
+      "name": "Hügelgrab"
+    },
+    {
+      "number": 3,
+      "start": 0.2584,
+      "marker": 0.2741,
+      "end": 0.278,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 4,
+      "start": 0.4053,
+      "marker": 0.4503,
+      "end": 0.4973,
+      "direction": 1,
+      "scale": 4,
+      "name": "Mutkurve"
+    },
+    {
+      "number": 5,
+      "start": 0.6539,
+      "marker": 0.6618,
+      "end": 0.6696,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.6715,
+      "marker": 0.6774,
+      "end": 0.6833,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.6853,
+      "marker": 0.697,
+      "end": 0.7107,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.7675,
+      "marker": 0.7773,
+      "end": 0.8008,
+      "direction": 1,
+      "scale": 2,
+      "name": "Munitionsfeld"
+    },
+    {
+      "number": 9,
+      "start": 0.8066,
+      "marker": 0.8164,
+      "end": 0.8341,
+      "direction": 0,
+      "scale": 2,
+      "name": "Pumpenhaus"
+    },
+    {
+      "number": 10,
+      "start": 0.8693,
+      "marker": 0.8889,
+      "end": 0.8947,
+      "direction": 1,
+      "scale": 3,
+      "name": "Fledermaushügel"
+    },
+    {
+      "number": 11,
+      "start": 0.8987,
+      "marker": 0.9085,
+      "end": 0.9319,
+      "direction": 0,
+      "scale": 1,
+      "name": "Kugelkopf"
+    },
+    {
+      "number": 12,
+      "start": 0.9398,
+      "marker": 0.9633,
+      "end": 0.9809,
+      "direction": 1,
+      "scale": 5,
+      "name": "Turn One"
+    }
+  ]
+}

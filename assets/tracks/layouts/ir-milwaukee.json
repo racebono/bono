@@ -1,0 +1,32 @@
+{
+  "name": "The Milwaukee Mile - Old",
+  "country": "USA",
+  "length": 1615,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.06192,
+      "end": 0.220433,
+      "marker": 0.141176
+    },
+    {
+      "number": 2,
+      "start": 0.221053,
+      "end": 0.371517,
+      "marker": 0.296285
+    },
+    {
+      "number": 3,
+      "start": 0.567802,
+      "end": 0.716409,
+      "marker": 0.642105
+    },
+    {
+      "number": 4,
+      "start": 0.717028,
+      "end": 0.858824,
+      "marker": 0.787926
+    }
+  ]
+}

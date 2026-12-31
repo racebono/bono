@@ -1,0 +1,123 @@
+{
+  "name": "Daytona International Speedway - Moto",
+  "length": 4724,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0,
+      "marker": 0.0032,
+      "end": 0.0063,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.0232,
+      "marker": 0.0338,
+      "end": 0.0591,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.0665,
+      "marker": 0.0718,
+      "end": 0.076,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.0781,
+      "marker": 0.0813,
+      "end": 0.0866,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.1267,
+      "marker": 0.1383,
+      "end": 0.1689,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.2323,
+      "marker": 0.2428,
+      "end": 0.2492,
+      "direction": 1,
+      "scale": 2,
+      "name": "Dogleg"
+    },
+    {
+      "number": 7,
+      "start": 0.2545,
+      "marker": 0.2597,
+      "end": 0.2798,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.3009,
+      "marker": 0.303,
+      "end": 0.3125,
+      "direction": 0,
+      "scale": 4,
+      "name": "West Horseshoe"
+    },
+    {
+      "number": 9,
+      "start": 0.3157,
+      "marker": 0.3315,
+      "end": 0.341,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.3463,
+      "marker": 0.3505,
+      "end": 0.3854,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.3885,
+      "marker": 0.3928,
+      "end": 0.416,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.4498,
+      "marker": 0.453,
+      "end": 0.4561,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 13,
+      "start": 0.6419,
+      "marker": 0.6546,
+      "end": 0.6757,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 14,
+      "start": 0.681,
+      "marker": 0.6831,
+      "end": 0.7813,
+      "direction": 0,
+      "scale": 5
+    }
+  ],
+  "pitentry": 0.9968,
+  "pitexit": 0.0032
+}

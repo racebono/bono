@@ -1,0 +1,63 @@
+{
+  "name": "Hockenheimring - 2001 - Grand Prix",
+  "length": 6823.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0322,
+      "end": 0.0535,
+      "marker": 0.0428,
+      "number": 1,
+      "name": "Nordkurve"
+    },
+    {
+      "start": 0.2719,
+      "end": 0.3085,
+      "marker": 0.2902,
+      "number": 2,
+      "name": "Bremskurve 1"
+    },
+    {
+      "start": 0.4646,
+      "end": 0.4734,
+      "marker": 0.469,
+      "number": 3,
+      "name": "Bremskurve 2"
+    },
+    {
+      "start": 0.4734,
+      "end": 0.5203,
+      "marker": 0.4969,
+      "number": 4,
+      "name": "Ostkurve"
+    },
+    {
+      "start": 0.6566,
+      "end": 0.6998,
+      "marker": 0.6782,
+      "number": 5,
+      "name": "Bremskurve 3"
+    },
+    {
+      "start": 0.8076,
+      "end": 0.8354,
+      "marker": 0.8215,
+      "number": 6,
+      "name": "Agip-Kurve"
+    },
+    {
+      "start": 0.8574,
+      "end": 0.8816,
+      "marker": 0.8695,
+      "number": 7,
+      "name": "Sachskurve"
+    },
+    {
+      "start": 0.9124,
+      "end": 0.96,
+      "marker": 0.9362,
+      "number": 8,
+      "name": "Opel-Kurve"
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "name": "Canadian Tire Motorsports Park",
+  "country": "Canada",
+  "length": 3914,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.042334,
+      "end": 0.092893,
+      "marker": 0.067614
+    },
+    {
+      "number": 2,
+      "name": "Clayton Corner",
+      "start": 0.158896,
+      "end": 0.237197,
+      "marker": 0.198047
+    },
+    {
+      "number": 3,
+      "name": "Quebec Corner",
+      "start": 0.27153,
+      "end": 0.347008,
+      "marker": 0.309269
+    },
+    {
+      "number": 4,
+      "start": 0.422101,
+      "end": 0.465243,
+      "marker": 0.443672
+    },
+    {
+      "number": 5,
+      "name": "Moss Corner",
+      "start": 0.474763,
+      "end": 0.526316,
+      "marker": 0.500539
+    },
+    {
+      "number": 6,
+      "start": 0.531705,
+      "end": 0.573325,
+      "marker": 0.552515
+    },
+    {
+      "number": 7,
+      "name": "The Esses",
+      "start": 0.802248,
+      "end": 0.92233,
+      "marker": 0.862289
+    },
+    {
+      "number": 8,
+      "name": "White's Corner",
+      "start": 0.924885,
+      "end": 0.977261,
+      "marker": 0.951073
+    }
+  ]
+}

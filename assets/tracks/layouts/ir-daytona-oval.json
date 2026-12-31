@@ -1,0 +1,39 @@
+{
+  "name": "Daytona International Speedway - Oval - 2008",
+  "country": "USA",
+  "length": 3993,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.147508,
+      "end": 0.254195,
+      "marker": 0.200851
+    },
+    {
+      "number": 2,
+      "start": 0.254445,
+      "end": 0.399699,
+      "marker": 0.327072
+    },
+    {
+      "number": 3,
+      "start": 0.626096,
+      "end": 0.733784,
+      "marker": 0.67994
+    },
+    {
+      "number": 4,
+      "start": 0.734035,
+      "end": 0.840471,
+      "marker": 0.787253
+    },
+    {
+      "number": 5,
+      "name": "Tri-Oval",
+      "start": 0.957175,
+      "end": 0.996995,
+      "marker": 0.977085
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "name": "Rockingham Speedway - Road Course",
+  "length": 2318.2,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0687,
+      "marker": 0.1631,
+      "end": 0.2404,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 2,
+      "start": 0.3584,
+      "marker": 0.4013,
+      "end": 0.4399,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.5215,
+      "marker": 0.5794,
+      "end": 0.6095,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.7061,
+      "marker": 0.7361,
+      "end": 0.749,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.7597,
+      "marker": 0.7747,
+      "end": 0.8928,
+      "direction": 0,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.779,
+  "pitexit": 0.2232
+}

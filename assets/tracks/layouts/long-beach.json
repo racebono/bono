@@ -1,0 +1,109 @@
+{
+  "name": "Grand Prix of Long Beach",
+  "country": "US",
+  "length": 3167,
+  "source": "Bono track catalog (MIT); LMU-Telemetry-Lab (MIT); CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.2163,
+      "marker": 0.229,
+      "end": 0.2417
+    },
+    {
+      "number": 2,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.2704,
+      "marker": 0.2767,
+      "end": 0.2831
+    },
+    {
+      "number": 3,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.2894,
+      "marker": 0.2958,
+      "end": 0.3022
+    },
+    {
+      "number": 4,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.3212,
+      "marker": 0.3327,
+      "end": 0.3441
+    },
+    {
+      "number": 5,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.3597,
+      "marker": 0.3771,
+      "end": 0.3944
+    },
+    {
+      "number": 6,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.486,
+      "marker": 0.5038,
+      "end": 0.5216
+    },
+    {
+      "number": 7,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.5248,
+      "marker": 0.5385,
+      "end": 0.5522
+    },
+    {
+      "number": 8,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.5773,
+      "marker": 0.5978,
+      "end": 0.6183
+    },
+    {
+      "number": 9,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.7793,
+      "marker": 0.7999,
+      "end": 0.8206
+    },
+    {
+      "number": 10,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.827,
+      "marker": 0.8461,
+      "end": 0.8651
+    },
+    {
+      "number": 11,
+      "name": "Fountain Hairpin",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.8683,
+      "marker": 0.8818,
+      "end": 0.8954
+    }
+  ],
+  "straight": [
+    {
+      "name": "Shoreline Drive",
+      "start": 0.8954,
+      "end": 0.2163
+    },
+    {
+      "name": "Convention Way",
+      "start": 0.6183,
+      "end": 0.7793
+    }
+  ]
+}

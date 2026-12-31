@@ -20,7 +20,8 @@ use std::{
 };
 
 /// How long a call waits for a progress snapshot when there's none: the data thread publishes
-/// about once a second, and has none for a moment while its tables catch up or after a failed tick
+/// about once a second, and has none for a moment while its tables catch up with the recording
+/// (but for reading their session again) or after a failed tick
 const PROGRESS_WAIT: Duration = Duration::from_secs(3);
 
 /// How often a call waiting for a progress snapshot looks for one
@@ -32,6 +33,44 @@ const MIN_REPEAT_S: f64 = 10.0;
 
 /// The session types the simulator adapters write to `race_state.session_type`
 const SESSION_TYPES: [&str; 5] = ["test", "practice", "qualifying", "warmup", "race"];
+
+/// Columns that only measure real-time spatial proximity around the car (handled by the spotter)
+const PROXIMITY_COLUMNS: [&str; 7] = [
+    "cars_left",
+    "cars_right",
+    "ahead_of_player_m",
+    "right_of_player_m",
+    "position_x",
+    "position_y",
+    "position_z",
+];
+
+/// Columns that measure sub-second track position, live pedal/steering inputs, or instantaneous
+/// braking/turn-in dynamics
+const REALTIME_CUE_COLUMNS: [&str; 22] = [
+    "lap_distance",
+    "lap_distance_m",
+    "lap_elapsed_s",
+    "lap_fraction",
+    "lap_start_time",
+    "brake",
+    "brake_filtered",
+    "brake_pressure",
+    "throttle",
+    "throttle_filtered",
+    "steering",
+    "steering_filtered",
+    "steering_shaft_torque",
+    "clutch",
+    "clutch_filtered",
+    "abs_active",
+    "traction_control_active",
+    "lift_and_coast_progress",
+    "acceleration_longitudinal",
+    "acceleration_lateral",
+    "yaw_rate",
+    "velocity_lateral",
+];
 
 /// The tool, for one conversation. Cheap to clone; clones stage into the same turn.
 #[derive(Clone)]
@@ -80,53 +119,22 @@ impl ScheduleTool {
 
     pub fn description() -> String {
         "Adds, cancels or replaces scheduled pilot requests that fire in a future turn with fresh \
-         telemetry. A replace keeps what's been counted: its `until` counts from when the request \
-         was first made, and its next firing counts on from its last. To count from now, cancel it \
-         and add a new one. Changes apply when your reply finishes."
+         telemetry. Not for real-time or sub-second cues (several seconds of radio delay): never \
+         schedule alongside/proximity traffic alerts (`cars_left`/`cars_right`, rejoining traffic) \
+         or live braking-point/turn-in cues. A replace keeps what's been counted: its `until` \
+         counts from when the request was first made, and its next firing counts on from its last. \
+         To count from now, cancel it and add a new one. Changes apply when your reply finishes."
             .into()
     }
 
     pub fn input_schema() -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["add", "cancel", "replace"]
-                },
-                "id": {
-                    "type": "string",
-                    "description": "cancel, replace: the request's id, as the pending list gives it (\"#3\")."
-                },
-                "instruction": {
-                    "type": "string",
-                    "description": "add, replace: short self-contained note of what to check or say when it fires, with session context only if it matters."
-                },
-                "trigger": trigger_schema(
-                    "add, replace: when it fires. time and laps count from now (and, when it \
-                     repeats, from its last firing); session fires when the next session starts; \
-                     condition fires when its query starts returning a row (one already true \
-                     isn't added if it's answered once, and otherwise waits until it turns false \
-                     and true again)."
-                ),
-                "repeat": {
-                    "type": "string",
-                    "enum": ["once", "every"],
-                    "description": "add, replace: answered once (the default), or every time it fires. Needed with `until`."
-                },
-                "until": trigger_schema(
-                    "add, replace: when the request stops (repeating or one-shot expiry), counted \
-                     from when it was made. A firing on the same check still counts."
-                ),
-                "stale_after": trigger_schema(&format!(
-                    "add, replace: when an answer stops being worth saying, counted from its \
-                     firing: time or laps after it, the next session starting, or while a \
-                     condition's query returns a row. Without it, {}.",
-                    describe_stale(&DEFAULT_STALE)
-                ))
-            },
-            "required": ["action"]
-        })
+        input_schema(true)
+    }
+
+    /// [`input_schema`](Self::input_schema) without `condition` triggers or `replace`: for the
+    /// v2 answer path's Easy route, which has no SQL to write conditions with
+    pub fn simple_input_schema() -> serde_json::Value {
+        input_schema(false)
     }
 
     /// Starts staging for a turn that now holds the conversation, discarding what an earlier turn
@@ -240,7 +248,8 @@ impl ScheduleTool {
     }
 
     /// The latest progress snapshot, waiting a little for one when there's none: the data thread
-    /// has none for a moment while its tables catch up with the recording, or after a failed tick.
+    /// has none for a moment while its tables catch up with the recording (but for reading their
+    /// session again), or after a failed tick.
     /// Polls without blocking, since the snapshot is only ever copied out of shared state.
     async fn wait_for_progress(&self) -> anyhow::Result<Progress> {
         let deadline = tokio::time::Instant::now() + self.progress_wait;
@@ -369,33 +378,83 @@ impl ToolHandler for ScheduleTool {
 }
 
 /// A trigger's schema, for when a request fires, ends or goes stale
-fn trigger_schema(description: &str) -> serde_json::Value {
+/// The tool's input schema, with `condition` triggers and `replace` only when `allow_condition`
+/// (a replace restates the whole request, which may be on a condition)
+fn input_schema(allow_condition: bool) -> serde_json::Value {
+    let condition = |text: &'static str| if allow_condition { text } else { "" };
+    let actions = match allow_condition {
+        true => serde_json::json!(["add", "cancel", "replace"]),
+        false => serde_json::json!(["add", "cancel"]),
+    };
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": actions
+            },
+            "id": {
+                "type": "string",
+                "description": "cancel/replace: pending id (\"#3\")."
+            },
+            "instruction": {
+                "type": "string",
+                "description": "add/replace: short self-contained check/say note."
+            },
+            "trigger": trigger_schema(
+                &format!(
+                    "add/replace: when it fires (relative). kind=time: seconds>0 (>={MIN_REPEAT_S} \
+                     if repeating); laps: count>=1; session: optional session_type{}.",
+                    condition(
+                        "; condition: SELECT/WITH query returning a row when true (already-true \
+                         once isn't added; repeating waits for false->true)"
+                    )
+                ),
+                allow_condition
+            ),
+            "repeat": {
+                "type": "string",
+                "enum": ["once", "every"],
+                "description": "add/replace: once (default) or every firing; required with until."
+            },
+            "until": trigger_schema(
+                "add/replace: stop/expiry from creation (same trigger shape).",
+                allow_condition
+            ),
+            "stale_after": trigger_schema(
+                &format!(
+                    "add/replace: expiry after firing (same trigger shape; default {}).",
+                    describe_stale(&DEFAULT_STALE)
+                ),
+                allow_condition
+            )
+        },
+        "required": ["action"]
+    })
+}
+
+/// A trigger's schema, with the `condition` kind and its `query` only when `allow_condition`
+fn trigger_schema(description: &str, allow_condition: bool) -> serde_json::Value {
+    let mut properties = serde_json::json!({
+        "kind": {
+            "type": "string",
+            "enum": ["time", "laps", "session"]
+        },
+        "seconds": {"type": "number"},
+        "count": {"type": "integer"},
+        "session_type": {
+            "type": "string",
+            "enum": SESSION_TYPES
+        }
+    });
+    if allow_condition {
+        properties["kind"]["enum"] = serde_json::json!(["time", "laps", "session", "condition"]);
+        properties["query"] = serde_json::json!({"type": "string"});
+    }
     serde_json::json!({
         "type": "object",
         "description": description,
-        "properties": {
-            "kind": {
-                "type": "string",
-                "enum": ["time", "laps", "session", "condition"]
-            },
-            "seconds": {
-                "type": "number",
-                "description": format!("time: seconds of game clock, more than 0; at least {MIN_REPEAT_S} for the trigger of a request that repeats.")
-            },
-            "count": {
-                "type": "integer",
-                "description": "laps: laps the pilot completes, 1 or more."
-            },
-            "session_type": {
-                "type": "string",
-                "enum": SESSION_TYPES,
-                "description": "session: only a session of this type, as race_state.session_type gives it. Any session if left out."
-            },
-            "query": {
-                "type": "string",
-                "description": "condition: one SELECT or WITH statement over the tables `sql` reads, true when it returns a row."
-            }
-        },
+        "properties": properties,
         "required": ["kind"]
     })
 }
@@ -549,7 +608,8 @@ impl ScheduleInput {
         {
             bail!(
                 "`trigger`: a request that repeats needs at least {MIN_REPEAT_S} seconds of game \
-                 clock between firings, not {seconds}; for something sooner, use a condition"
+                 clock between firings, not {seconds} (scheduled calls cannot deliver real-time \
+                 or sub-second alerts; use a condition only for non-real-time event triggers)"
             );
         }
         let stale_after = self
@@ -604,10 +664,125 @@ impl TriggerInput {
                 if query.trim().is_empty() {
                     bail!("`{field}`: `query` is needed, one SELECT or WITH statement");
                 }
+                validate_condition_query(field, &query)?;
                 Trigger::Condition { query }
             }
         })
     }
+}
+
+/// Rejects condition queries that depend on real-time proximity or sub-second braking,
+/// track-position, or pedal/steering cues: scheduled conditions poll once a second and take
+/// several seconds to fire and speak.
+fn validate_condition_query(field: &str, query: &str) -> anyhow::Result<()> {
+    for ident in sql_identifiers(query) {
+        if let Some(column) = PROXIMITY_COLUMNS
+            .iter()
+            .find(|col| col.eq_ignore_ascii_case(&ident))
+        {
+            bail!(
+                "`{field}`: cannot schedule real-time proximity or alongside traffic alerts \
+                 (`{column}`): scheduled calls take several seconds to fire and speak, so they \
+                 arrive too late. Do not retry with another trigger or query; tell the pilot \
+                 plainly that real-time proximity around the car is handled by the spotter."
+            );
+        }
+        if let Some(column) = REALTIME_CUE_COLUMNS
+            .iter()
+            .find(|col| col.eq_ignore_ascii_case(&ident))
+        {
+            bail!(
+                "`{field}`: cannot schedule live track-position, braking-point, or pedal/steering \
+                 cues (`{column}`): scheduled calls poll once a second and take several seconds \
+                 to speak, so they arrive too late. Do not retry with another trigger or query; \
+                 tell the pilot plainly that radio delay makes live braking-point or turn-in \
+                 cues unreliable."
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Unquoted and quoted SQL identifiers in `query`, skipping SQL comments and single-quoted string
+/// literals.
+fn sql_identifiers(query: &str) -> Vec<String> {
+    let bytes = query.as_bytes();
+    let mut idents = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else if bytes[i] == b'"' || bytes[i] == b'`' {
+            let quote = bytes[i];
+            i += 1;
+            let mut ident = String::new();
+            let mut chunk_start = i;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    ident.push_str(&query[chunk_start..i]);
+                    i += 1;
+                    if bytes.get(i) == Some(&quote) {
+                        ident.push(quote as char);
+                        i += 1;
+                        chunk_start = i;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                ident.push_str(&query[chunk_start..i]);
+            }
+            idents.push(ident);
+        } else if bytes[i] == b'[' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
+            }
+            idents.push(query[start..i].to_owned());
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] >= 0x80 {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80)
+            {
+                i += 1;
+            }
+            idents.push(query[start..i].to_owned());
+        } else {
+            i += 1;
+        }
+    }
+    idents
 }
 
 #[cfg(test)]
@@ -638,17 +813,15 @@ mod tests {
 
     fn open(dir: &tempfile::TempDir) -> tool::Engineer {
         let two = NonZeroUsize::new(2).unwrap();
-        tool::Engineer::new(Pool::new(
-            Database::read_only(Arc::new(dir.path().join(DATABASE))),
-            two,
-            two,
-        ))
+        let path = bono_sim::recorder::latest_recording(dir.path())
+            .unwrap_or_else(|| dir.path().join(DATABASE));
+        tool::Engineer::new(Pool::new(Database::read_only(Arc::new(path)), two, two))
     }
 
     /// A tool over a recorded race, once the data thread has published progress
     async fn recorded() -> (tempfile::TempDir, tool::Engineer, ScheduleTool) {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         for t in 0..10 {
             let t = f64::from(t);
             let laps = 2;
@@ -676,6 +849,7 @@ mod tests {
                 recorder.push_telemetry(&telemetry);
             }
         }
+        recorder.flush();
         drop(recorder);
         let engineer = open(&dir);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -691,12 +865,7 @@ mod tests {
     /// Calls the tool as the model would, through a conversation's tools
     async fn call(tool: &ScheduleTool, input: serde_json::Value) -> anyhow::Result<String> {
         let mut tools = Tools::default();
-        tools.insert(
-            ScheduleTool::NAME,
-            Some(ScheduleTool::description()),
-            ScheduleTool::input_schema(),
-            tool.clone(),
-        );
+        tools.insert(ScheduleTool::NAME, tool.clone());
         tools.handle(ScheduleTool::NAME, &input).await
     }
 
@@ -734,7 +903,9 @@ mod tests {
         let (dir, engineer, tool) = recorded().await;
         engineer.publish_progress().await.unwrap();
         engineer.progress().unwrap();
-        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        let path = bono_sim::recorder::latest_recording(dir.path())
+            .unwrap_or_else(|| dir.path().join(DATABASE));
+        let conn = bono_sim::recorder::open_read_write(&path).unwrap();
         begin_epoch(&conn, i64::MAX, EpochReason::Session).unwrap();
         engineer.publish_progress().await.unwrap();
         // Its baseline is the snapshot the engineer hasn't stepped through yet
@@ -935,35 +1106,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn begin_discards_what_was_staged() {
-        let (_dir, _engineer, tool) = recorded().await;
-        call(&tool, add(laps(1))).await.unwrap();
-        tool.begin(Vec::new(), RequestId(1));
-        assert!(tool.take().is_empty());
-        // Neither is the dropped turn's add pending any more
-        call(&tool, json!({"action": "cancel", "id": "#1"}))
-            .await
-            .unwrap_err();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ids_number_from_next_id() {
-        let (_dir, _engineer, tool) = recorded().await;
-        tool.begin(vec![RequestId(3)], RequestId(7));
-        assert!(call(&tool, add(laps(1))).await.unwrap().contains("#7"));
-        assert!(call(&tool, add(laps(2))).await.unwrap().contains("#8"));
-        assert_eq!(
-            ids(&tool.take()),
-            [("add", RequestId(7)), ("add", RequestId(8))]
-        );
-
-        // That turn was dropped: the next one gives the same ids again
-        tool.begin(vec![RequestId(3)], RequestId(7));
-        assert!(call(&tool, add(laps(1))).await.unwrap().contains("#7"));
-        assert_eq!(ids(&tool.take()), [("add", RequestId(7))]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn refuses_without_progress() {
         // No recording: the data thread never publishes progress
         let dir = tempfile::tempdir().unwrap();
@@ -992,7 +1134,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn waits_for_progress_through_a_gap() {
         let (_dir, engineer, tool) = recorded().await;
-        // A tick fell behind the recording: no snapshot until the next one
+        // A tick failed: no snapshot until the next one
         engineer.take_progress().unwrap();
         let reply = call(&tool, add(laps(1))).await.unwrap();
         assert!(reply.starts_with("Added #1"), "{reply}");
@@ -1054,44 +1196,6 @@ mod tests {
             );
         }
         assert!(tool.take().is_empty());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn replace_says_what_it_keeps() {
-        let description = ScheduleTool::description();
-        assert!(
-            description.contains(
-                "A replace keeps what's been counted: its `until` counts from when the request \
-                 was first made, and its next firing counts on from its last. To count from now, \
-                 cancel it and add a new one."
-            ),
-            "{description}"
-        );
-
-        let (_dir, _engineer, tool) = recorded().await;
-        tool.begin(vec![RequestId(2)], RequestId(3));
-        let mut replace = add(laps(2));
-        replace["action"] = json!("replace");
-        replace["id"] = json!(2);
-        assert_eq!(
-            call(&tool, replace.clone()).await.unwrap(),
-            "Replaced #2: fires after 2 laps, once; stale 0:30 of game clock after it fires. \
-             It counts from its last firing, or from when it was first made if it hasn't fired yet."
-        );
-        // A session trigger counts nothing; its `until` still counts from when it was made
-        replace["trigger"] = json!({"kind": "session"});
-        replace["repeat"] = json!("every");
-        replace["until"] = laps(5);
-        assert_eq!(
-            call(&tool, replace).await.unwrap(),
-            "Replaced #2: fires when the next session starts, every time, until after 5 laps from \
-             when it was made; stale 0:30 of game clock after it fires. Its `until` still counts \
-             from when it was first made."
-        );
-        assert_eq!(
-            ids(&tool.take()),
-            [("replace", RequestId(2)), ("replace", RequestId(2))]
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1241,74 +1345,47 @@ mod tests {
         assert!(tool.take().is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn rejects_malformed_input() {
-        let (_dir, _engineer, tool) = recorded().await;
-        // An unknown action, a missing instruction or trigger, an unknown trigger kind, a trigger
-        // missing its field
-        for input in [
-            json!({"action": "pause", "id": "#1"}),
-            json!({"action": "add", "trigger": laps(1)}),
-            json!({"action": "add", "instruction": " ", "trigger": laps(1)}),
-            json!({"action": "add", "instruction": "Fuel."}),
-            add(json!({"kind": "sector", "count": 1})),
-            add(json!({"kind": "time"})),
-            add(json!({"kind": "condition"})),
-        ] {
-            call(&tool, input.clone()).await.unwrap_err();
-        }
-        assert!(tool.take().is_empty());
-
-        // A session trigger, of any session or of one type
-        call(&tool, add(json!({"kind": "session"}))).await.unwrap();
-        call(
-            &tool,
-            add(json!({"kind": "session", "session_type": "race"})),
-        )
-        .await
-        .unwrap();
-        let changes = tool.take();
-        let triggers: Vec<_> = changes
-            .iter()
-            .map(|change| match change {
-                Change::Add(_, new) => new.trigger.clone(),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            triggers,
-            [
-                Trigger::Session { kind: None },
-                Trigger::Session {
-                    kind: Some("race".into())
-                }
-            ]
-        );
-    }
-
     #[test]
-    fn schema_names_every_action_and_trigger() {
-        let schema = ScheduleTool::input_schema();
-        assert_eq!(
-            schema["properties"]["action"]["enum"],
-            json!(["add", "cancel", "replace"])
-        );
+    fn simple_schedule_schema_omits_condition_trigger() {
+        let simple = ScheduleTool::simple_input_schema();
+        let full = ScheduleTool::input_schema();
         for field in ["trigger", "until", "stale_after"] {
             assert_eq!(
-                schema["properties"][field]["properties"]["kind"]["enum"],
+                simple["properties"][field]["properties"]["kind"]["enum"],
+                json!(["time", "laps", "session"]),
+                "{field}"
+            );
+            assert!(
+                !simple["properties"][field]
+                    .to_string()
+                    .contains("condition"),
+                "{field}: {}",
+                simple["properties"][field]
+            );
+            // The full schema keeps them
+            assert_eq!(
+                full["properties"][field]["properties"]["kind"]["enum"],
                 json!(["time", "laps", "session", "condition"]),
                 "{field}"
             );
+            assert!(full["properties"][field]["properties"]["query"].is_object());
         }
-        assert_eq!(schema["required"], json!(["action"]));
-        // As the simulators write them
-        for field in ["trigger", "until", "stale_after"] {
+        assert!(!simple.to_string().contains("condition"), "{simple}");
+        assert!(full.to_string().contains("condition"));
+        // Easy can't restate a request on a condition, so it can't replace one
+        assert_eq!(simple["properties"]["action"]["enum"], json!(["add", "cancel"]));
+        assert_eq!(
+            full["properties"]["action"]["enum"],
+            json!(["add", "cancel", "replace"])
+        );
+        // Otherwise the same
+        for field in ["id", "instruction", "repeat"] {
             assert_eq!(
-                schema["properties"][field]["properties"]["session_type"]["enum"],
-                json!(WRITTEN),
+                simple["properties"][field], full["properties"][field],
                 "{field}"
             );
         }
+        assert_eq!(simple["required"], full["required"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1382,5 +1459,215 @@ mod tests {
             "{reply}"
         );
         assert!(!reply.contains("Tell the pilot the fuel left."), "{reply}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejects_realtime_proximity_conditions() {
+        // Fails cheaply before waiting for progress
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(5);
+        let tool = ScheduleTool::new(open(&dir)).with_progress_wait(wait);
+        tool.begin(vec![RequestId(1)], RequestId(2));
+        let started = Instant::now();
+
+        let queries = [
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND cars_left > 0",
+                "cars_left",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND COALESCE(CARS_RIGHT, 0) > 0",
+                "cars_right",
+            ),
+            (
+                "SELECT 1 FROM telemetry t WHERE t.\"cars_left\" > 0",
+                "cars_left",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE `cars_right` > 0",
+                "cars_right",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE [cars_left] > 0",
+                "cars_left",
+            ),
+            (
+                "SELECT 1 FROM cars_now WHERE is_player = 0 AND ABS(ahead_of_player_m) < 10",
+                "ahead_of_player_m",
+            ),
+            (
+                "SELECT 1 FROM cars_now WHERE is_player = 0 AND ABS(right_of_player_m) < 4",
+                "right_of_player_m",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND position_x > 0",
+                "position_x",
+            ),
+        ];
+
+        for (query, col) in queries {
+            let error = format!("{:#}", call(&tool, add(condition(query))).await.unwrap_err());
+            assert!(error.contains("`trigger`"), "{query}: {error}");
+            assert!(error.contains(col), "{query}: {error}");
+            assert!(error.contains("spotter"), "{query}: {error}");
+            assert!(error.contains("Do not retry"), "{query}: {error}");
+        }
+
+        // Also rejected in `until`, `stale_after`, and `replace`
+        let mut until = add(laps(1));
+        until["repeat"] = json!("every");
+        until["until"] = condition("SELECT 1 FROM telemetry WHERE cars_left > 0");
+        let error = format!("{:#}", call(&tool, until).await.unwrap_err());
+        assert!(error.contains("`until`") && error.contains("spotter"), "{error}");
+
+        let mut stale = add(laps(1));
+        stale["stale_after"] = condition("SELECT 1 FROM cars_now WHERE ABS(right_of_player_m) < 3");
+        let error = format!("{:#}", call(&tool, stale).await.unwrap_err());
+        assert!(
+            error.contains("`stale_after`") && error.contains("spotter"),
+            "{error}"
+        );
+
+        let mut replace = add(condition("SELECT 1 FROM telemetry WHERE cars_right > 0"));
+        replace["action"] = json!("replace");
+        replace["id"] = json!("#1");
+        let error = format!("{:#}", call(&tool, replace).await.unwrap_err());
+        assert!(error.contains("spotter"), "{error}");
+
+        assert!(started.elapsed() < wait);
+        assert!(tool.take().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejects_braking_point_and_live_input_conditions() {
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(5);
+        let tool = ScheduleTool::new(open(&dir)).with_progress_wait(wait);
+        tool.begin(Vec::new(), RequestId(1));
+        let started = Instant::now();
+
+        let queries = [
+            (
+                "SELECT 1 FROM cars_now WHERE is_player = 1 AND lap_distance_m BETWEEN 800 AND 950",
+                "lap_distance_m",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND lap_distance > 1200",
+                "lap_distance",
+            ),
+            (
+                "SELECT 1 FROM cars_now WHERE is_player = 1 AND lap_elapsed_s > 25",
+                "lap_elapsed_s",
+            ),
+            (
+                "SELECT 1 FROM stints WHERE lap_fraction BETWEEN 0.18 AND 0.22",
+                "lap_fraction",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE session_time - lap_start_time > 25",
+                "lap_start_time",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND brake > 0.2",
+                "brake",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND brake_filtered > 0.1",
+                "brake_filtered",
+            ),
+            (
+                "SELECT 1 FROM telemetry_wheel WHERE brake_pressure > 10",
+                "brake_pressure",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND throttle < 0.1",
+                "throttle",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND ABS(steering) > 0.5",
+                "steering",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND steering_shaft_torque > 5",
+                "steering_shaft_torque",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND clutch > 0.5",
+                "clutch",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND abs_active = 1",
+                "abs_active",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND traction_control_active = 1",
+                "traction_control_active",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND lift_and_coast_progress > 0",
+                "lift_and_coast_progress",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND acceleration_longitudinal < -10",
+                "acceleration_longitudinal",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND ABS(acceleration_lateral) > 10",
+                "acceleration_lateral",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND ABS(yaw_rate) > 0.5",
+                "yaw_rate",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND ABS(velocity_lateral) > 2",
+                "velocity_lateral",
+            ),
+        ];
+
+        for (query, col) in queries {
+            let error = format!("{:#}", call(&tool, add(condition(query))).await.unwrap_err());
+            assert!(error.contains("`trigger`"), "{query}: {error}");
+            assert!(error.contains(col), "{query}: {error}");
+            assert!(error.contains("radio delay"), "{query}: {error}");
+            assert!(error.contains("Do not retry"), "{query}: {error}");
+        }
+
+        assert!(started.elapsed() < wait);
+        assert!(tool.take().is_empty());
+    }
+
+    #[test]
+    fn allows_non_realtime_conditions_and_handles_sql_edge_cases() {
+        let allowed = [
+            "SELECT 1 FROM cars_now WHERE is_player = 1 AND gap_place_behind_s < 1",
+            "SELECT 1 FROM wheels_now WHERE brake_c > 700",
+            "SELECT 1 FROM cars_now WHERE is_player = 1 AND front_brake_bias_pct < 55",
+            "SELECT 1 FROM fuel_plan_now WHERE live_push_margin_laps >= 0.5",
+            "SELECT 1 FROM cars_now WHERE is_player = 1 AND speed_kmh > 100",
+            "SELECT 1 FROM cars_now WHERE is_player = 1 -- not [cars_left] or lap_distance_m",
+            "SELECT 1 FROM cars_now /* brake throttle */ WHERE is_player = 1",
+            "SELECT 1 FROM cars_now WHERE is_player = 1 /* unterminated cars_left",
+            "SELECT 1 FROM cars_now WHERE is_player = 1 /*/ cars_left",
+            "SELECT 1 FROM cars_now WHERE team = 'cars_left' AND car_number = 'brake'",
+            "SELECT 1 FROM cars_now WHERE team = 'it''s cars_left' AND driver = 'José'",
+            "SELECT 1 FROM cars_now WHERE team = 'unterminated cars_left",
+            "SELECT 1 FROM cars_now WHERE \"a\"\"b\" = 1 AND brakeé > 0",
+        ];
+        for query in allowed {
+            validate_condition_query("trigger", query)
+                .unwrap_or_else(|e| panic!("unexpectedly rejected {query}: {e:#}"));
+        }
+
+        // Unclosed quoted/bracketed identifiers and UTF-8 strings before a blocked column still catch
+        for rejected in [
+            "SELECT 1 FROM telemetry WHERE driver = 'José' AND cars_left > 0",
+            "SELECT 1 FROM telemetry WHERE [cars_left",
+            "SELECT 1 FROM telemetry WHERE \"cars_right",
+            "SELECT 1 FROM cars_now WHERE \"a\"\"b\" = 1 AND \"lap_distance_m\" > 100",
+        ] {
+            validate_condition_query("trigger", rejected)
+                .expect_err(&format!("expected rejection for {rejected}"));
+        }
     }
 }

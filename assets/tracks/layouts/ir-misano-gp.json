@@ -1,0 +1,87 @@
+{
+  "name": "Misano World Circuit Marco Simoncelli - Grand Prix",
+  "country": "Italy",
+  "length": 4174,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.047916,
+      "end": 0.077863,
+      "marker": 0.062889
+    },
+    {
+      "number": 2,
+      "start": 0.078103,
+      "end": 0.106373,
+      "marker": 0.092238
+    },
+    {
+      "number": 3,
+      "name": "Variante del Parco",
+      "start": 0.106612,
+      "end": 0.148539,
+      "marker": 0.127575
+    },
+    {
+      "number": 4,
+      "name": "Curva del Rio",
+      "start": 0.18208,
+      "end": 0.223766,
+      "marker": 0.202923
+    },
+    {
+      "number": 5,
+      "start": 0.227599,
+      "end": 0.253953,
+      "marker": 0.240776
+    },
+    {
+      "number": 6,
+      "name": "Curva Quercia",
+      "start": 0.38093,
+      "end": 0.416866,
+      "marker": 0.398898
+    },
+    {
+      "number": 7,
+      "name": "Curva Tramonto",
+      "start": 0.48874,
+      "end": 0.543364,
+      "marker": 0.516052
+    },
+    {
+      "number": 8,
+      "name": "Curvone",
+      "start": 0.651414,
+      "end": 0.692142,
+      "marker": 0.671778
+    },
+    {
+      "number": 9,
+      "start": 0.757068,
+      "end": 0.788213,
+      "marker": 0.77264
+    },
+    {
+      "number": 10,
+      "name": "Curva del Carro",
+      "start": 0.799713,
+      "end": 0.832295,
+      "marker": 0.816004
+    },
+    {
+      "number": 11,
+      "start": 0.84092,
+      "end": 0.871346,
+      "marker": 0.856133
+    },
+    {
+      "number": 12,
+      "name": "Curva Misano",
+      "start": 0.910637,
+      "end": 0.946334,
+      "marker": 0.928486
+    }
+  ]
+}

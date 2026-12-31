@@ -1,0 +1,32 @@
+{
+  "name": "South Boston Speedway",
+  "country": "USA",
+  "length": 593,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099494,
+      "end": 0.214165,
+      "marker": 0.15683
+    },
+    {
+      "number": 2,
+      "start": 0.215852,
+      "end": 0.354132,
+      "marker": 0.284992
+    },
+    {
+      "number": 3,
+      "start": 0.537943,
+      "end": 0.708263,
+      "marker": 0.623103
+    },
+    {
+      "number": 4,
+      "start": 0.709949,
+      "end": 0.848229,
+      "marker": 0.779089
+    }
+  ]
+}

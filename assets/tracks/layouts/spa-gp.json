@@ -1,0 +1,193 @@
+{
+  "name": "Circuit de Spa-Francorchamps",
+  "country": "BE",
+  "length": 7004,
+  "pitentry": 0.9498,
+  "pitexit": 0.0613,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "La Source",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.0308,
+      "marker": 0.0351,
+      "end": 0.0408
+    },
+    {
+      "number": 2,
+      "name": "Eau Rouge",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.1261,
+      "marker": 0.1297,
+      "end": 0.1318
+    },
+    {
+      "number": 3,
+      "name": "Raidillon",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.1383,
+      "marker": 0.1426,
+      "end": 0.1548
+    },
+    {
+      "number": 4,
+      "name": "Raidillon",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.1591,
+      "marker": 0.1619,
+      "end": 0.167
+    },
+    {
+      "number": 5,
+      "name": "Les Combes",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.3196,
+      "marker": 0.326,
+      "end": 0.331
+    },
+    {
+      "number": 6,
+      "name": "Les Combes",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.3318,
+      "marker": 0.3346,
+      "end": 0.3432
+    },
+    {
+      "number": 7,
+      "name": "Malmedy",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.3533,
+      "marker": 0.359,
+      "end": 0.3654
+    },
+    {
+      "number": 8,
+      "name": "Bruxelles",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.4049,
+      "marker": 0.422,
+      "end": 0.4299
+    },
+    {
+      "number": 9,
+      "name": "Jacky Ickx",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.4443,
+      "marker": 0.45,
+      "end": 0.4572
+    },
+    {
+      "number": 10,
+      "name": "Pouhon",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.5181,
+      "marker": 0.5231,
+      "end": 0.5388
+    },
+    {
+      "number": 11,
+      "name": "Pouhon",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.5446,
+      "marker": 0.5639,
+      "end": 0.5732
+    },
+    {
+      "number": 12,
+      "name": "Fagnes",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.6134,
+      "marker": 0.6205,
+      "end": 0.6349
+    },
+    {
+      "number": 13,
+      "name": "Campus",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.637,
+      "marker": 0.6499,
+      "end": 0.6571
+    },
+    {
+      "number": 14,
+      "name": "Stavelot",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.6807,
+      "marker": 0.69,
+      "end": 0.6943
+    },
+    {
+      "number": 15,
+      "name": "Paul Frère",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.7094,
+      "marker": 0.7115,
+      "end": 0.7287
+    },
+    {
+      "number": 16,
+      "name": "Blanchimont",
+      "direction": 0,
+      "scale": 5,
+      "start": 0.8097,
+      "marker": 0.8298,
+      "end": 0.8312
+    },
+    {
+      "number": 17,
+      "name": "Blanchimont",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.8563,
+      "marker": 0.8663,
+      "end": 0.872
+    },
+    {
+      "number": 18,
+      "name": "Bus Stop Chicane",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.9394,
+      "marker": 0.9437,
+      "end": 0.9466
+    },
+    {
+      "number": 19,
+      "name": "Bus Stop Chicane",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.9473,
+      "marker": 0.9523,
+      "end": 0.9573
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9573,
+      "end": 0.0308
+    },
+    {
+      "name": "Kemmel Straight",
+      "start": 0.167,
+      "end": 0.3196
+    }
+  ]
+}

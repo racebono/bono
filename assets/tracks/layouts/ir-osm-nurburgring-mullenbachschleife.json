@@ -1,0 +1,65 @@
+{
+  "name": "Nürburgring Grand-Prix-Strecke - Müllenbachschleife",
+  "length": 1477.8,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0807,
+      "marker": 0.0941,
+      "end": 0.1579,
+      "direction": 0,
+      "scale": 3,
+      "name": "Michael-Schumacher-S"
+    },
+    {
+      "number": 2,
+      "start": 0.168,
+      "marker": 0.1983,
+      "end": 0.2218,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 3,
+      "start": 0.2319,
+      "marker": 0.2588,
+      "end": 0.2789,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.289,
+      "marker": 0.3058,
+      "end": 0.3293,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.336,
+      "marker": 0.3596,
+      "end": 0.373,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.41,
+      "marker": 0.4335,
+      "end": 0.4839,
+      "direction": 1,
+      "scale": 2,
+      "name": "Ford-Kurve"
+    },
+    {
+      "number": 7,
+      "start": 0.7998,
+      "marker": 0.8267,
+      "end": 0.9073,
+      "direction": 1,
+      "scale": 2
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+{
+  "name": "Cadwell Park Circuit - Full",
+  "country": "England",
+  "length": 3467,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Coppice",
+      "start": 0.079319,
+      "end": 0.112489,
+      "marker": 0.095904
+    },
+    {
+      "number": 2,
+      "name": "Right-Hander Before Charlies",
+      "start": 0.13441,
+      "end": 0.169599,
+      "marker": 0.152005
+    },
+    {
+      "number": 3,
+      "name": "Charlies",
+      "start": 0.183155,
+      "end": 0.233631,
+      "marker": 0.208393
+    },
+    {
+      "number": 4,
+      "name": "Park",
+      "start": 0.389386,
+      "end": 0.436977,
+      "marker": 0.413181
+    },
+    {
+      "number": 5,
+      "name": "Chris Curve",
+      "start": 0.451399,
+      "end": 0.510528,
+      "marker": 0.480963
+    },
+    {
+      "number": 6,
+      "name": "Gooseneck",
+      "start": 0.522065,
+      "end": 0.579752,
+      "marker": 0.550909
+    },
+    {
+      "number": 7,
+      "name": "Mansfield",
+      "start": 0.605711,
+      "end": 0.634554,
+      "marker": 0.620133
+    },
+    {
+      "number": 8,
+      "name": "Right-Left After Mansfield",
+      "start": 0.635997,
+      "end": 0.666859,
+      "marker": 0.651428
+    },
+    {
+      "number": 9,
+      "name": "Left-Right Before the Mountain",
+      "start": 0.714739,
+      "end": 0.76435,
+      "marker": 0.739544
+    },
+    {
+      "number": 10,
+      "name": "Hall's Bend",
+      "start": 0.801846,
+      "end": 0.868186,
+      "marker": 0.835016
+    },
+    {
+      "number": 11,
+      "name": "The Hairpin",
+      "start": 0.868474,
+      "end": 0.888376,
+      "marker": 0.878425
+    },
+    {
+      "number": 12,
+      "name": "Barn",
+      "start": 0.905682,
+      "end": 0.935102,
+      "marker": 0.920392
+    }
+  ]
+}

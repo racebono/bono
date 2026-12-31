@@ -1,0 +1,99 @@
+{
+  "name": "Virginia International Raceway - North Course",
+  "country": "USA",
+  "length": 3622,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Horseshoe",
+      "start": 0.093871,
+      "end": 0.140806,
+      "marker": 0.117338
+    },
+    {
+      "number": 2,
+      "name": "NASCAR Bend",
+      "start": 0.218112,
+      "end": 0.25069,
+      "marker": 0.234401
+    },
+    {
+      "number": 3,
+      "name": "Left Hook",
+      "start": 0.270569,
+      "end": 0.299834,
+      "marker": 0.285202
+    },
+    {
+      "number": 4,
+      "start": 0.306461,
+      "end": 0.328272,
+      "marker": 0.317366
+    },
+    {
+      "number": 5,
+      "start": 0.328548,
+      "end": 0.356157,
+      "marker": 0.342352
+    },
+    {
+      "number": 6,
+      "name": "Snake",
+      "start": 0.356433,
+      "end": 0.400331,
+      "marker": 0.378382
+    },
+    {
+      "number": 7,
+      "name": "Uphill",
+      "start": 0.482606,
+      "end": 0.510768,
+      "marker": 0.496687
+    },
+    {
+      "number": 8,
+      "start": 0.532027,
+      "end": 0.562396,
+      "marker": 0.547211
+    },
+    {
+      "number": 9,
+      "start": 0.587245,
+      "end": 0.612093,
+      "marker": 0.599669
+    },
+    {
+      "number": 10,
+      "start": 0.623136,
+      "end": 0.639702,
+      "marker": 0.631419
+    },
+    {
+      "number": 11,
+      "name": "Roller Coaster",
+      "start": 0.681115,
+      "end": 0.708724,
+      "marker": 0.69492
+    },
+    {
+      "number": 12,
+      "start": 0.709553,
+      "end": 0.736334,
+      "marker": 0.722943
+    },
+    {
+      "number": 13,
+      "start": 0.758421,
+      "end": 0.780508,
+      "marker": 0.769464
+    },
+    {
+      "number": 14,
+      "name": "Hog Pen",
+      "start": 0.794313,
+      "end": 0.852292,
+      "marker": 0.823302
+    }
+  ]
+}

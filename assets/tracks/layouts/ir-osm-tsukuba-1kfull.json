@@ -1,0 +1,71 @@
+{
+  "name": "Tsukuba Circuit - 1000 Full",
+  "length": 993.2,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0101,
+      "marker": 0.0254,
+      "end": 0.0406,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.0457,
+      "marker": 0.1065,
+      "end": 0.274,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.345,
+      "marker": 0.3856,
+      "end": 0.4617,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.4667,
+      "marker": 0.5226,
+      "end": 0.5428,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.5987,
+      "marker": 0.624,
+      "end": 0.6646,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.6748,
+      "marker": 0.695,
+      "end": 0.7509,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.7762,
+      "marker": 0.7914,
+      "end": 0.8523,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.9436,
+      "marker": 0.9944,
+      "end": 0.0045,
+      "direction": 1,
+      "scale": 2
+    }
+  ]
+}

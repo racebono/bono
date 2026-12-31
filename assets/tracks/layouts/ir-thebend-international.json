@@ -1,0 +1,116 @@
+{
+  "name": "Shell V-Power Motorsport Park at The Bend - International Circuit",
+  "country": "Australia",
+  "length": 4884,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.143325,
+      "end": 0.167895,
+      "marker": 0.15561
+    },
+    {
+      "number": 2,
+      "start": 0.168919,
+      "end": 0.192465,
+      "marker": 0.180692
+    },
+    {
+      "number": 3,
+      "start": 0.193489,
+      "end": 0.231368,
+      "marker": 0.212428
+    },
+    {
+      "number": 4,
+      "start": 0.235463,
+      "end": 0.260033,
+      "marker": 0.247748
+    },
+    {
+      "number": 5,
+      "start": 0.280508,
+      "end": 0.311425,
+      "marker": 0.295966
+    },
+    {
+      "number": 6,
+      "start": 0.356265,
+      "end": 0.394144,
+      "marker": 0.375205
+    },
+    {
+      "number": 7,
+      "start": 0.398239,
+      "end": 0.421376,
+      "marker": 0.409808
+    },
+    {
+      "number": 8,
+      "start": 0.440213,
+      "end": 0.458231,
+      "marker": 0.449222
+    },
+    {
+      "number": 9,
+      "start": 0.482187,
+      "end": 0.495495,
+      "marker": 0.488841
+    },
+    {
+      "number": 10,
+      "start": 0.505733,
+      "end": 0.520066,
+      "marker": 0.512899
+    },
+    {
+      "number": 11,
+      "start": 0.546274,
+      "end": 0.562039,
+      "marker": 0.554156
+    },
+    {
+      "number": 12,
+      "start": 0.569206,
+      "end": 0.597871,
+      "marker": 0.583538
+    },
+    {
+      "number": 13,
+      "start": 0.677723,
+      "end": 0.700246,
+      "marker": 0.688984
+    },
+    {
+      "number": 14,
+      "start": 0.741196,
+      "end": 0.757576,
+      "marker": 0.749386
+    },
+    {
+      "number": 15,
+      "start": 0.769861,
+      "end": 0.792383,
+      "marker": 0.781122
+    },
+    {
+      "number": 16,
+      "start": 0.796478,
+      "end": 0.823096,
+      "marker": 0.809787
+    },
+    {
+      "number": 17,
+      "start": 0.878378,
+      "end": 0.893939,
+      "marker": 0.886159
+    },
+    {
+      "number": 18,
+      "start": 0.93837,
+      "end": 0.952088,
+      "marker": 0.945229
+    }
+  ]
+}

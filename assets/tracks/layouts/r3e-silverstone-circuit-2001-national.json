@@ -1,0 +1,46 @@
+{
+  "name": "Silverstone Circuit - 2001 - National",
+  "length": 2638.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.1137,
+      "end": 0.2142,
+      "marker": 0.1639,
+      "number": 1,
+      "name": "Copse"
+    },
+    {
+      "start": 0.318,
+      "end": 0.3594,
+      "marker": 0.3387,
+      "number": 2
+    },
+    {
+      "start": 0.3597,
+      "end": 0.464,
+      "marker": 0.4119,
+      "number": 3
+    },
+    {
+      "start": 0.6766,
+      "end": 0.7551,
+      "marker": 0.7158,
+      "number": 4
+    },
+    {
+      "start": 0.7555,
+      "end": 0.8491,
+      "marker": 0.8023,
+      "number": 5,
+      "name": "Luffield"
+    },
+    {
+      "start": 0.8832,
+      "end": 0.9439,
+      "marker": 0.9135,
+      "number": 6,
+      "name": "Woodcote"
+    }
+  ]
+}

@@ -1,0 +1,94 @@
+{
+  "name": "Silverstone International Circuit",
+  "country": "GB",
+  "length": 2979,
+  "pitentry": 0.7528,
+  "pitexit": 0.1948,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Abbey",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.0906,
+      "marker": 0.0973,
+      "end": 0.1259
+    },
+    {
+      "number": 2,
+      "name": "Farm",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.1545,
+      "marker": 0.1864,
+      "end": 0.1948
+    },
+    {
+      "number": 3,
+      "name": "Village",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.2502,
+      "marker": 0.2653,
+      "end": 0.2771
+    },
+    {
+      "number": 4,
+      "name": "The Loop",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.3006,
+      "marker": 0.3074,
+      "end": 0.3158
+    },
+    {
+      "number": 5,
+      "name": "Aintree",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.3527,
+      "marker": 0.3611,
+      "end": 0.3712
+    },
+    {
+      "number": 6,
+      "name": "Stowe",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.6518,
+      "marker": 0.6686,
+      "end": 0.719
+    },
+    {
+      "number": 7,
+      "name": "Vale",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.8299,
+      "marker": 0.84,
+      "end": 0.85
+    },
+    {
+      "number": 8,
+      "name": "Club",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.8534,
+      "marker": 0.8618,
+      "end": 0.934
+    }
+  ],
+  "straight": [
+    {
+      "name": "Hamilton Straight",
+      "start": 0.934,
+      "end": 0.0906
+    },
+    {
+      "name": "Hangar Straight",
+      "start": 0.3712,
+      "end": 0.6518
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "name": "Summit Point Raceway - Short",
+  "length": 2364.3,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1824,
+      "marker": 0.1908,
+      "end": 0.2474,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.2494,
+      "marker": 0.2704,
+      "end": 0.2767,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.4171,
+      "marker": 0.4276,
+      "end": 0.4507,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.4863,
+      "marker": 0.5094,
+      "end": 0.5429,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.5471,
+      "marker": 0.566,
+      "end": 0.6414,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.6519,
+      "marker": 0.6687,
+      "end": 0.6834,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.7064,
+      "marker": 0.7127,
+      "end": 0.7588,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.9244,
+      "marker": 0.9517,
+      "end": 0.9873,
+      "direction": 1,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.9057,
+  "pitexit": 0.0964
+}

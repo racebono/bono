@@ -1,0 +1,38 @@
+{
+  "name": "Anderstorp Motorbana - South",
+  "length": 1779.3,
+  "source": "CrewChiefV4 (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "start": 0.0365,
+      "end": 0.1686,
+      "marker": 0.1026,
+      "number": 1
+    },
+    {
+      "start": 0.4075,
+      "end": 0.5283,
+      "marker": 0.4679,
+      "number": 2
+    },
+    {
+      "start": 0.5564,
+      "end": 0.6295,
+      "marker": 0.5929,
+      "number": 3
+    },
+    {
+      "start": 0.6744,
+      "end": 0.8936,
+      "marker": 0.784,
+      "number": 4,
+      "name": "Karussell"
+    },
+    {
+      "start": 0.9133,
+      "end": 0.9554,
+      "marker": 0.9344,
+      "number": 5
+    }
+  ]
+}

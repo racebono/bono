@@ -1,0 +1,132 @@
+{
+  "name": "Michelin Raceway Road Atlanta",
+  "country": "US",
+  "length": 4088,
+  "source": "Bono track catalog (MIT); LMU-Telemetry-Lab (MIT); CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "The Diving Turn",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.0864,
+      "marker": 0.116,
+      "end": 0.1456
+    },
+    {
+      "number": 2,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.1558,
+      "marker": 0.1749,
+      "end": 0.1939
+    },
+    {
+      "number": 3,
+      "name": "The Esses",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.1972,
+      "marker": 0.2034,
+      "end": 0.2095
+    },
+    {
+      "number": 4,
+      "name": "The Esses",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.2158,
+      "marker": 0.2298,
+      "end": 0.2439
+    },
+    {
+      "number": 5,
+      "name": "The Esses",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.2699,
+      "marker": 0.3162,
+      "end": 0.3624
+    },
+    {
+      "number": 6,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.466,
+      "marker": 0.4857,
+      "end": 0.5054
+    },
+    {
+      "number": 7,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.5191,
+      "marker": 0.5339,
+      "end": 0.5488
+    },
+    {
+      "number": 8,
+      "direction": 0,
+      "scale": 5,
+      "start": 0.5649,
+      "marker": 0.5985,
+      "end": 0.632
+    },
+    {
+      "number": 9,
+      "direction": 1,
+      "scale": 5,
+      "start": 0.7182,
+      "marker": 0.7606,
+      "end": 0.8029
+    },
+    {
+      "number": "10A",
+      "name": "Chicane",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.8478,
+      "marker": 0.8604,
+      "end": 0.8729
+    },
+    {
+      "number": "10B",
+      "name": "Chicane",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.8729,
+      "marker": 0.8854,
+      "end": 0.898
+    },
+    {
+      "number": 11,
+      "name": "Bridge Turn",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.9176,
+      "marker": 0.9352,
+      "end": 0.9528
+    },
+    {
+      "number": 12,
+      "name": "Roller Coaster",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.9613,
+      "marker": 0.9773,
+      "end": 0.9933
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9933,
+      "end": 0.0864
+    },
+    {
+      "name": "Back Straight",
+      "start": 0.5488,
+      "end": 0.8478
+    }
+  ]
+}

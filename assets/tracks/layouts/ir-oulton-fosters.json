@@ -1,0 +1,64 @@
+{
+  "name": "Oulton Park Circuit - Fosters",
+  "country": "England",
+  "length": 2645,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Old Hall",
+      "start": 0.049149,
+      "end": 0.117202,
+      "marker": 0.083176
+    },
+    {
+      "number": 2,
+      "name": "Dentons",
+      "start": 0.181474,
+      "end": 0.217391,
+      "marker": 0.199433
+    },
+    {
+      "number": 3,
+      "name": "Cascades",
+      "start": 0.232514,
+      "end": 0.281664,
+      "marker": 0.257089
+    },
+    {
+      "number": 4,
+      "name": "Fosters",
+      "start": 0.302457,
+      "end": 0.325142,
+      "marker": 0.3138
+    },
+    {
+      "number": 5,
+      "name": "Knickerbrook",
+      "start": 0.385633,
+      "end": 0.434783,
+      "marker": 0.410208
+    },
+    {
+      "number": 6,
+      "name": "Druids",
+      "start": 0.623819,
+      "end": 0.706994,
+      "marker": 0.665406
+    },
+    {
+      "number": 7,
+      "name": "Lodge",
+      "start": 0.831758,
+      "end": 0.880907,
+      "marker": 0.856333
+    },
+    {
+      "number": 8,
+      "name": "Deer Leap",
+      "start": 0.907372,
+      "end": 0.954631,
+      "marker": 0.931002
+    }
+  ]
+}

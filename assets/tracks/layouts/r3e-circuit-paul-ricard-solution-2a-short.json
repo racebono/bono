@@ -1,0 +1,68 @@
+{
+  "name": "Circuit Paul Ricard - Solution 2A short",
+  "length": 3812.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.1154,
+      "end": 0.1338,
+      "marker": 0.1246,
+      "number": 1
+    },
+    {
+      "start": 0.1443,
+      "end": 0.1718,
+      "marker": 0.1581,
+      "number": 2
+    },
+    {
+      "start": 0.2007,
+      "end": 0.3004,
+      "marker": 0.2505,
+      "number": 3,
+      "name": "Chicane Nord"
+    },
+    {
+      "start": 0.4617,
+      "end": 0.5102,
+      "marker": 0.4859,
+      "number": 4,
+      "name": "Courbe de Signes"
+    },
+    {
+      "start": 0.5561,
+      "end": 0.648,
+      "marker": 0.602,
+      "number": 5,
+      "name": "Le Beausset"
+    },
+    {
+      "start": 0.6821,
+      "end": 0.7411,
+      "marker": 0.7116,
+      "number": 6,
+      "name": "Bendor"
+    },
+    {
+      "start": 0.7476,
+      "end": 0.8224,
+      "marker": 0.785,
+      "number": 7,
+      "name": "Village"
+    },
+    {
+      "start": 0.829,
+      "end": 0.8749,
+      "marker": 0.8519,
+      "number": 8,
+      "name": "Virage de la Tour"
+    },
+    {
+      "start": 0.8814,
+      "end": 0.9116,
+      "marker": 0.8965,
+      "number": 9,
+      "name": "Virage du Pont"
+    }
+  ]
+}

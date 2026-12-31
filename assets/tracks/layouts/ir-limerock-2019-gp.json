@@ -1,0 +1,50 @@
+{
+  "name": "Lime Rock Park - Grand Prix",
+  "country": "USA",
+  "length": 2336,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Big Bend",
+      "start": 0.081336,
+      "end": 0.214041,
+      "marker": 0.147688
+    },
+    {
+      "number": 2,
+      "name": "Lefthander",
+      "start": 0.235445,
+      "end": 0.31036,
+      "marker": 0.272902
+    },
+    {
+      "number": 3,
+      "name": "Righthander",
+      "start": 0.310788,
+      "end": 0.372432,
+      "marker": 0.34161
+    },
+    {
+      "number": 4,
+      "name": "Uphill Chicane",
+      "start": 0.483733,
+      "end": 0.545805,
+      "marker": 0.514769
+    },
+    {
+      "number": 5,
+      "name": "West Bend",
+      "start": 0.633562,
+      "end": 0.706336,
+      "marker": 0.669949
+    },
+    {
+      "number": 6,
+      "name": "Downhill",
+      "start": 0.78339,
+      "end": 0.877568,
+      "marker": 0.830479
+    }
+  ]
+}

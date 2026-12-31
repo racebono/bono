@@ -1,0 +1,45 @@
+{
+  "name": "Daytona International Speedway - Speedway (Not Supported)",
+  "length": 4000.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0025,
+      "end": 0.0563,
+      "marker": 0.0294,
+      "number": 1,
+      "name": "The Tri-Oval"
+    },
+    {
+      "start": 0.1487,
+      "end": 0.2662,
+      "marker": 0.2074,
+      "number": 2
+    },
+    {
+      "start": 0.2665,
+      "end": 0.3837,
+      "marker": 0.3251,
+      "number": 3
+    },
+    {
+      "start": 0.6075,
+      "end": 0.728,
+      "marker": 0.6678,
+      "number": 4
+    },
+    {
+      "start": 0.728,
+      "end": 0.8488,
+      "marker": 0.7884,
+      "number": 5
+    },
+    {
+      "start": 0.9363,
+      "end": 1.0,
+      "marker": 0.9682,
+      "number": 6,
+      "name": "The Tri-Oval"
+    }
+  ]
+}

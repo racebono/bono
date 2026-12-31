@@ -1,0 +1,146 @@
+{
+  "name": "DEKRA Lausitzring - DEKRA Lausitzring - GP Course Oval T1",
+  "length": 4500.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0733,
+      "marker": 0.0822,
+      "end": 0.0878,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.0956,
+      "marker": 0.1067,
+      "end": 0.1111,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.1144,
+      "marker": 0.1222,
+      "end": 0.1411,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.1533,
+      "marker": 0.1678,
+      "end": 0.1745,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.1756,
+      "marker": 0.1833,
+      "end": 0.19,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.1933,
+      "marker": 0.1967,
+      "end": 0.2,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.2545,
+      "marker": 0.2578,
+      "end": 0.2611,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.2633,
+      "marker": 0.2678,
+      "end": 0.2711,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.3367,
+      "marker": 0.3478,
+      "end": 0.3522,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.3545,
+      "marker": 0.3645,
+      "end": 0.3722,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.3845,
+      "marker": 0.4178,
+      "end": 0.4356,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 12,
+      "start": 0.5511,
+      "marker": 0.5545,
+      "end": 0.6178,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 13,
+      "start": 0.7189,
+      "marker": 0.7311,
+      "end": 0.7467,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.77,
+      "marker": 0.7745,
+      "end": 0.79,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 15,
+      "start": 0.8134,
+      "marker": 0.8311,
+      "end": 0.8356,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 16,
+      "start": 0.8367,
+      "marker": 0.8556,
+      "end": 0.8678,
+      "direction": 0,
+      "scale": 2,
+      "name": "Innenstrecke Variante"
+    },
+    {
+      "number": 17,
+      "start": 0.8711,
+      "marker": 0.9134,
+      "end": 0.9289,
+      "direction": 0,
+      "scale": 4
+    }
+  ],
+  "pitentry": 0.9133,
+  "pitexit": 0.9333
+}

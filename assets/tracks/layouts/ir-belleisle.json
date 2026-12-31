@@ -1,0 +1,92 @@
+{
+  "name": "Detroit Grand Prix at Belle Isle - Belle Isle",
+  "country": "USA",
+  "length": 3756,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.015131,
+      "end": 0.055857,
+      "marker": 0.035494
+    },
+    {
+      "number": 2,
+      "start": 0.064222,
+      "end": 0.102663,
+      "marker": 0.083443
+    },
+    {
+      "number": 3,
+      "start": 0.239964,
+      "end": 0.275119,
+      "marker": 0.257541
+    },
+    {
+      "number": 4,
+      "start": 0.311695,
+      "end": 0.333779,
+      "marker": 0.322737
+    },
+    {
+      "number": 5,
+      "start": 0.364529,
+      "end": 0.391759,
+      "marker": 0.378144
+    },
+    {
+      "number": 6,
+      "start": 0.411195,
+      "end": 0.441142,
+      "marker": 0.426169
+    },
+    {
+      "number": 7,
+      "start": 0.615468,
+      "end": 0.639743,
+      "marker": 0.627605
+    },
+    {
+      "number": 8,
+      "start": 0.661686,
+      "end": 0.681082,
+      "marker": 0.671384
+    },
+    {
+      "number": 9,
+      "start": 0.695202,
+      "end": 0.720677,
+      "marker": 0.707939
+    },
+    {
+      "number": 10,
+      "start": 0.727739,
+      "end": 0.742854,
+      "marker": 0.735297
+    },
+    {
+      "number": 11,
+      "start": 0.749469,
+      "end": 0.761993,
+      "marker": 0.755731
+    },
+    {
+      "number": 12,
+      "start": 0.823502,
+      "end": 0.850434,
+      "marker": 0.836968
+    },
+    {
+      "number": 13,
+      "start": 0.859516,
+      "end": 0.887686,
+      "marker": 0.873601
+    },
+    {
+      "number": 14,
+      "start": 0.953061,
+      "end": 0.98922,
+      "marker": 0.971141
+    }
+  ]
+}

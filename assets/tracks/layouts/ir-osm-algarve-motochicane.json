@@ -1,0 +1,136 @@
+{
+  "name": "Algarve International Circuit - Moto - Chicanes",
+  "length": 4459.4,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1451,
+      "marker": 0.1507,
+      "end": 0.1563,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1797,
+      "marker": 0.1864,
+      "end": 0.1931,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.2143,
+      "marker": 0.2232,
+      "end": 0.2333,
+      "direction": 1,
+      "scale": 1,
+      "name": "Curva Lagos"
+    },
+    {
+      "number": 4,
+      "start": 0.2444,
+      "marker": 0.2578,
+      "end": 0.2668,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.3773,
+      "marker": 0.3851,
+      "end": 0.3951,
+      "direction": 0,
+      "scale": 1,
+      "name": "Curva da Torre Vip"
+    },
+    {
+      "number": 6,
+      "start": 0.4297,
+      "marker": 0.4375,
+      "end": 0.4476,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 7,
+      "start": 0.4811,
+      "marker": 0.4877,
+      "end": 0.5,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.5145,
+      "marker": 0.5257,
+      "end": 0.5346,
+      "direction": 1,
+      "scale": 2,
+      "name": "Curva Samsung"
+    },
+    {
+      "number": 9,
+      "start": 0.5949,
+      "marker": 0.6038,
+      "end": 0.6206,
+      "direction": 0,
+      "scale": 4,
+      "name": "Curva Craig Jones"
+    },
+    {
+      "number": 10,
+      "start": 0.6485,
+      "marker": 0.6764,
+      "end": 0.6853,
+      "direction": 1,
+      "scale": 2,
+      "name": "Curva Portimão"
+    },
+    {
+      "number": 11,
+      "start": 0.7132,
+      "marker": 0.7433,
+      "end": 0.75,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.7578,
+      "marker": 0.7679,
+      "end": 0.7724,
+      "direction": 0,
+      "scale": 1,
+      "name": "Curva Sagres"
+    },
+    {
+      "number": 13,
+      "start": 0.7791,
+      "marker": 0.788,
+      "end": 0.827,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.8583,
+      "marker": 0.8628,
+      "end": 0.8706,
+      "direction": 1,
+      "scale": 2,
+      "name": "Curva Galp"
+    },
+    {
+      "number": 15,
+      "start": 0.9018,
+      "marker": 0.9108,
+      "end": 0.932,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.8482,
+  "pitexit": 0.1306
+}

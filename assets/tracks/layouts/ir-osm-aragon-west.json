@@ -1,0 +1,89 @@
+{
+  "name": "MotorLand Aragón - West",
+  "length": 2713.7,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9949,
+      "marker": 0.0022,
+      "end": 0.0314,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.0547,
+      "marker": 0.0638,
+      "end": 0.0875,
+      "direction": 0,
+      "scale": 2,
+      "name": "Curva Carlos Checa"
+    },
+    {
+      "number": 3,
+      "start": 0.1786,
+      "marker": 0.195,
+      "end": 0.2077,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.2314,
+      "marker": 0.2515,
+      "end": 0.266,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2988,
+      "marker": 0.308,
+      "end": 0.359,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.3644,
+      "marker": 0.3972,
+      "end": 0.4136,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.5139,
+      "marker": 0.5266,
+      "end": 0.5412,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.5449,
+      "marker": 0.5594,
+      "end": 0.6925,
+      "direction": 0,
+      "scale": 1,
+      "name": "Curva Marc Márquez"
+    },
+    {
+      "number": 9,
+      "start": 0.8729,
+      "marker": 0.882,
+      "end": 0.8929,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.9257,
+      "marker": 0.9512,
+      "end": 0.9676,
+      "direction": 1,
+      "scale": 3
+    }
+  ]
+}

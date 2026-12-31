@@ -1,0 +1,79 @@
+{
+  "name": "[Legacy] Silverstone Circuit - 2008 - International",
+  "country": "England",
+  "length": 3568,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Copse",
+      "start": 0.084081,
+      "end": 0.158352,
+      "marker": 0.121216
+    },
+    {
+      "number": 2,
+      "start": 0.235146,
+      "end": 0.265695,
+      "marker": 0.25042
+    },
+    {
+      "number": 3,
+      "start": 0.265975,
+      "end": 0.343049,
+      "marker": 0.304512
+    },
+    {
+      "number": 4,
+      "start": 0.50028,
+      "end": 0.536155,
+      "marker": 0.518218
+    },
+    {
+      "number": 5,
+      "start": 0.536155,
+      "end": 0.577354,
+      "marker": 0.556755
+    },
+    {
+      "number": 6,
+      "start": 0.577635,
+      "end": 0.610987,
+      "marker": 0.594311
+    },
+    {
+      "number": 7,
+      "name": "Bridge",
+      "start": 0.654989,
+      "end": 0.704877,
+      "marker": 0.679933
+    },
+    {
+      "number": 8,
+      "start": 0.7287,
+      "end": 0.77074,
+      "marker": 0.74972
+    },
+    {
+      "number": 9,
+      "name": "Brooklands",
+      "start": 0.793161,
+      "end": 0.823711,
+      "marker": 0.808436
+    },
+    {
+      "number": 10,
+      "name": "Luffield",
+      "start": 0.823991,
+      "end": 0.89546,
+      "marker": 0.859725
+    },
+    {
+      "number": 11,
+      "name": "Woodcote",
+      "start": 0.936099,
+      "end": 0.983744,
+      "marker": 0.959922
+    }
+  ]
+}

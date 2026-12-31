@@ -1,0 +1,73 @@
+{
+  "name": "Circuit Park Zandvoort - Grand Prix - 2009",
+  "country": "Netherlands",
+  "length": 4249,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Tarzanbocht",
+      "start": 0.087079,
+      "end": 0.120028,
+      "marker": 0.103554
+    },
+    {
+      "number": 2,
+      "start": 0.169452,
+      "end": 0.183573,
+      "marker": 0.176512
+    },
+    {
+      "number": 3,
+      "name": "Hugenholtz",
+      "start": 0.202401,
+      "end": 0.228289,
+      "marker": 0.215345
+    },
+    {
+      "number": 4,
+      "name": "Scheivlak",
+      "start": 0.39068,
+      "end": 0.463639,
+      "marker": 0.427159
+    },
+    {
+      "number": 5,
+      "start": 0.480113,
+      "end": 0.506001,
+      "marker": 0.493057
+    },
+    {
+      "number": 6,
+      "start": 0.536597,
+      "end": 0.562485,
+      "marker": 0.549541
+    },
+    {
+      "number": 7,
+      "start": 0.593081,
+      "end": 0.623676,
+      "marker": 0.608378
+    },
+    {
+      "number": 8,
+      "name": "The Chicane",
+      "start": 0.729583,
+      "end": 0.764886,
+      "marker": 0.747235
+    },
+    {
+      "number": 9,
+      "start": 0.819016,
+      "end": 0.844905,
+      "marker": 0.83196
+    },
+    {
+      "number": 10,
+      "name": "Luyendijk",
+      "start": 0.8755,
+      "end": 0.927277,
+      "marker": 0.901389
+    }
+  ]
+}

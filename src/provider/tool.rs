@@ -12,7 +12,7 @@ pub trait ToolHandler: Send + Sync {
     ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static;
 }
 
-/// A conversation's tools: what the model is told about each, and what runs it.
+/// A session's tool handlers, dispatched by name.
 #[derive(Default)]
 pub struct Tools {
     /// In the order they were added
@@ -21,34 +21,17 @@ pub struct Tools {
 
 struct Tool {
     name: &'static str,
-    description: Option<String>,
-    input_schema: serde_json::Value,
     handler: Box<dyn RawToolHandler>,
 }
 
-/// A tool as the model is told about it.
-pub struct ToolDefinition<'a> {
-    pub name: &'static str,
-    pub description: Option<&'a str>,
-    /// A JSON Schema of its input
-    pub input_schema: &'a serde_json::Value,
-}
-
 impl Tools {
-    /// Adds a tool, or replaces the one with the same name.
-    pub fn insert<H>(
-        &mut self,
-        name: &'static str,
-        description: Option<String>,
-        input_schema: serde_json::Value,
-        handler: H,
-    ) where
+    /// Adds a tool handler, or replaces the one with the same name.
+    pub fn insert<H>(&mut self, name: &'static str, handler: H)
+    where
         H: ToolHandler + 'static,
     {
         let tool = Tool {
             name,
-            description,
-            input_schema,
             handler: Box::new(handler),
         };
         match self.tools.iter_mut().find(|tool| tool.name == name) {
@@ -57,13 +40,10 @@ impl Tools {
         }
     }
 
-    /// Every tool, as the model is told about it.
-    pub fn definitions(&self) -> impl Iterator<Item = ToolDefinition<'_>> {
-        self.tools.iter().map(|tool| ToolDefinition {
-            name: tool.name,
-            description: tool.description.as_deref(),
-            input_schema: &tool.input_schema,
-        })
+    /// Names of registered tool handlers, in insertion order.
+    #[cfg(test)]
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.tools.iter().map(|tool| tool.name)
     }
 
     /// Runs the model's call of the tool `name`. The future doesn't borrow the tools or the input.

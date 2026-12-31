@@ -1,0 +1,113 @@
+{
+  "name": "Fuji International Speedway - No Chicane",
+  "length": 4464.8,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.146,
+      "marker": 0.1526,
+      "end": 0.1658,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1834,
+      "marker": 0.19,
+      "end": 0.1955,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.2701,
+      "marker": 0.2756,
+      "end": 0.2877,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.3031,
+      "marker": 0.3755,
+      "end": 0.3931,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.4216,
+      "marker": 0.4293,
+      "end": 0.4656,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.4864,
+      "marker": 0.4996,
+      "end": 0.5073,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 7,
+      "start": 0.5369,
+      "marker": 0.5523,
+      "end": 0.5567,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 8,
+      "start": 0.605,
+      "marker": 0.6116,
+      "end": 0.6171,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.6193,
+      "marker": 0.6259,
+      "end": 0.6336,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.6358,
+      "marker": 0.6435,
+      "end": 0.6489,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.6555,
+      "marker": 0.6753,
+      "end": 0.6929,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.6973,
+      "marker": 0.7412,
+      "end": 0.7489,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.7708,
+      "marker": 0.806,
+      "end": 0.8136,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.8584,
+  "pitexit": 0.1416
+}

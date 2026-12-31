@@ -1,0 +1,32 @@
+{
+  "name": "EchoPark Speedway (Atlanta) - Oval - 2008",
+  "country": "USA",
+  "length": 2428,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100082,
+      "end": 0.25,
+      "marker": 0.175041
+    },
+    {
+      "number": 2,
+      "start": 0.250412,
+      "end": 0.400329,
+      "marker": 0.325371
+    },
+    {
+      "number": 3,
+      "start": 0.600494,
+      "end": 0.750412,
+      "marker": 0.675453
+    },
+    {
+      "number": 4,
+      "start": 0.750824,
+      "end": 0.900741,
+      "marker": 0.825783
+    }
+  ]
+}

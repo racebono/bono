@@ -1,0 +1,105 @@
+{
+  "name": "Lusail International Circuit (Short)",
+  "country": "QA",
+  "length": 3701,
+  "pitentry": 0.9327,
+  "pitexit": 0.1739,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.1999,
+      "marker": 0.2189,
+      "end": 0.2544
+    },
+    {
+      "number": 2,
+      "direction": 0,
+      "scale": 4,
+      "start": 0.2544,
+      "marker": 0.2729,
+      "end": 0.2974
+    },
+    {
+      "number": 3,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.2974,
+      "marker": 0.335,
+      "end": 0.3432
+    },
+    {
+      "number": 4,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.3432,
+      "marker": 0.3513,
+      "end": 0.3621
+    },
+    {
+      "number": 5,
+      "direction": 0,
+      "scale": 4,
+      "start": 0.3621,
+      "marker": 0.3729,
+      "end": 0.3981
+    },
+    {
+      "number": 6,
+      "direction": 0,
+      "scale": 6,
+      "start": 0.3981,
+      "marker": 0.4134,
+      "end": 0.418
+    },
+    {
+      "number": 7,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.5404,
+      "marker": 0.5593,
+      "end": 0.5877
+    },
+    {
+      "number": 8,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.5877,
+      "marker": 0.616,
+      "end": 0.6444
+    },
+    {
+      "number": 9,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.6444,
+      "marker": 0.6728,
+      "end": 0.6917
+    },
+    {
+      "number": 10,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.7376,
+      "marker": 0.7566,
+      "end": 0.7755
+    },
+    {
+      "number": 11,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.8673,
+      "marker": 0.8862,
+      "end": 0.9052
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9052,
+      "end": 0.1999
+    }
+  ]
+}

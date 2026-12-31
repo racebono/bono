@@ -1,0 +1,86 @@
+{
+  "name": "Hockenheimring Baden-Württemberg - Outer",
+  "country": "Germany",
+  "length": 4352,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Nord Kurve",
+      "start": 0.044941,
+      "end": 0.080877,
+      "marker": 0.062909
+    },
+    {
+      "number": 2,
+      "start": 0.179682,
+      "end": 0.199801,
+      "marker": 0.189741
+    },
+    {
+      "number": 3,
+      "start": 0.201252,
+      "end": 0.21186,
+      "marker": 0.206556
+    },
+    {
+      "number": 4,
+      "start": 0.212221,
+      "end": 0.241577,
+      "marker": 0.226899
+    },
+    {
+      "number": 5,
+      "name": "Parabolica",
+      "start": 0.243051,
+      "end": 0.41454,
+      "marker": 0.328796
+    },
+    {
+      "number": 6,
+      "name": "Spitzkehre Hairpin",
+      "start": 0.467601,
+      "end": 0.497492,
+      "marker": 0.482546
+    },
+    {
+      "number": 7,
+      "name": "Mobil 1",
+      "start": 0.722386,
+      "end": 0.767707,
+      "marker": 0.745047
+    },
+    {
+      "number": 8,
+      "name": "Sachs",
+      "start": 0.80073,
+      "end": 0.839574,
+      "marker": 0.820152
+    },
+    {
+      "number": 9,
+      "start": 0.845396,
+      "end": 0.864562,
+      "marker": 0.854979
+    },
+    {
+      "number": 10,
+      "start": 0.865576,
+      "end": 0.880405,
+      "marker": 0.872991
+    },
+    {
+      "number": 11,
+      "start": 0.885321,
+      "end": 0.912895,
+      "marker": 0.899108
+    },
+    {
+      "number": 12,
+      "name": "Südkurve",
+      "start": 0.914204,
+      "end": 0.954455,
+      "marker": 0.934329
+    }
+  ]
+}

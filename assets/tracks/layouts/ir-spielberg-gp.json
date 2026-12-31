@@ -1,0 +1,74 @@
+{
+  "name": "Red Bull Ring - Grand Prix",
+  "country": "Austria",
+  "length": 4283,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Niki Lauda",
+      "start": 0.090124,
+      "end": 0.120243,
+      "marker": 0.105183
+    },
+    {
+      "number": 2,
+      "start": 0.249825,
+      "end": 0.279944,
+      "marker": 0.264884
+    },
+    {
+      "number": 3,
+      "name": "Remus",
+      "start": 0.303526,
+      "end": 0.338548,
+      "marker": 0.321037
+    },
+    {
+      "number": 4,
+      "name": "Gosser",
+      "start": 0.49965,
+      "end": 0.534672,
+      "marker": 0.517161
+    },
+    {
+      "number": 5,
+      "start": 0.553117,
+      "end": 0.576232,
+      "marker": 0.564674
+    },
+    {
+      "number": 6,
+      "name": "Power Horse",
+      "start": 0.613122,
+      "end": 0.661919,
+      "marker": 0.63752
+    },
+    {
+      "number": 7,
+      "start": 0.685034,
+      "end": 0.719122,
+      "marker": 0.702078
+    },
+    {
+      "number": 8,
+      "start": 0.719356,
+      "end": 0.765818,
+      "marker": 0.742587
+    },
+    {
+      "number": 9,
+      "name": "Jochen Rindtbocht",
+      "start": 0.856176,
+      "end": 0.893066,
+      "marker": 0.874621
+    },
+    {
+      "number": 10,
+      "name": "A1",
+      "start": 0.909409,
+      "end": 0.948868,
+      "marker": 0.929138
+    }
+  ]
+}

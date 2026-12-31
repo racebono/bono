@@ -1,16 +1,16 @@
 //! Race numbers from LMU's own local web API (the one its UI uses): the plugin interface doesn't
-//! have them. They're fetched on the recorder's writer thread and only read when scoring arrives,
-//! so the game's threads never wait on the web API.
+//! have them. They're fetched on the web poller thread and only read when scoring arrives, so the
+//! game's threads never wait on the web API.
 
+use crate::LocalApi;
 use bono_sim::sys::bono_standing;
 use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{Mutex, PoisonError},
-    time::Duration,
 };
 
-const URL: &str = "http://localhost:6397/rest/watch/standings";
+const PATH: &str = "/rest/watch/standings";
 
 /// Each slot's car and its number, as of the last answer.
 #[derive(Default)]
@@ -22,20 +22,31 @@ struct Car {
     number: String,
 }
 
+/// Parsed slot -> car mapping fetched off-lock, ready to apply under the poller's generation guard.
+pub struct CarSnapshot(HashMap<i64, Car>);
+
+impl CarSnapshot {
+    #[cfg(test)]
+    pub(crate) fn from_body(body: &str) -> Option<Self> {
+        let cars = parse(body);
+        (!cars.is_empty()).then_some(Self(cars))
+    }
+}
+
 impl CarNumbers {
-    /// Fetches them again, keeping what's known if the web API doesn't answer (in time) with cars.
-    pub fn refresh(&self) {
-        // About 3 s in all
-        let agent = crate::local_agent(Duration::from_millis(750));
-        let Some(body) = agent
-            .get(URL)
-            .call()
-            .ok()
-            .and_then(|mut response| response.body_mut().read_to_string().ok())
-        else {
-            return;
-        };
-        self.update(&body);
+    /// Fetches car numbers from LMU's local web API without mutating `CarNumbers`. Returns `None`
+    /// if the web API doesn't answer (in time) or returns no cars.
+    pub fn fetch(api: &LocalApi) -> Option<CarSnapshot> {
+        let body = api.get(PATH)?;
+        let cars = parse(&body);
+        (!cars.is_empty()).then_some(CarSnapshot(cars))
+    }
+
+    /// Applies a previously fetched snapshot, keeping what's known if it has no cars.
+    pub fn apply(&self, snapshot: CarSnapshot) {
+        if !snapshot.0.is_empty() {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = snapshot.0;
+        }
     }
 
     /// Forgets every car, for a new event.
@@ -46,10 +57,10 @@ impl CarNumbers {
             .clear();
     }
 
+    #[cfg(test)]
     fn update(&self, body: &str) {
-        let cars = parse(body);
-        if !cars.is_empty() {
-            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = cars;
+        if let Some(snapshot) = CarSnapshot::from_body(body) {
+            self.apply(snapshot);
         }
     }
 

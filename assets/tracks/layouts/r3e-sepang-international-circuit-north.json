@@ -1,0 +1,76 @@
+{
+  "name": "Sepang International Circuit - North",
+  "length": 2706.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.2132,
+      "marker": 0.2526,
+      "end": 0.2652,
+      "direction": 1,
+      "scale": 2,
+      "name": "Pangkor Laut Chicane"
+    },
+    {
+      "number": 2,
+      "start": 0.2705,
+      "marker": 0.2813,
+      "end": 0.3046,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.31,
+      "marker": 0.3261,
+      "end": 0.3547,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.3637,
+      "marker": 0.3834,
+      "end": 0.4282,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 5,
+      "start": 0.5626,
+      "marker": 0.5733,
+      "end": 0.5841,
+      "direction": 1,
+      "scale": 1,
+      "name": "Langkawi Curve"
+    },
+    {
+      "number": 6,
+      "start": 0.6575,
+      "marker": 0.7435,
+      "end": 0.7525,
+      "direction": 0,
+      "scale": 4,
+      "name": "Genting Curve"
+    },
+    {
+      "number": 7,
+      "start": 0.7579,
+      "marker": 0.8277,
+      "end": 0.8367,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.851,
+      "marker": 0.8671,
+      "end": 0.8761,
+      "direction": 1,
+      "scale": 1
+    }
+  ],
+  "pitentry": 0.8799,
+  "pitexit": 0.8925
+}

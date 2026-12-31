@@ -1,0 +1,50 @@
+{
+  "name": "Lime Rock Park - Classic",
+  "country": "USA",
+  "length": 2351,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Big Bend",
+      "start": 0.07505,
+      "end": 0.212936,
+      "marker": 0.143993
+    },
+    {
+      "number": 2,
+      "name": "Lefthander",
+      "start": 0.237009,
+      "end": 0.306439,
+      "marker": 0.271724
+    },
+    {
+      "number": 3,
+      "name": "Righthander",
+      "start": 0.315869,
+      "end": 0.367371,
+      "marker": 0.34162
+    },
+    {
+      "number": 4,
+      "name": "Uphill",
+      "start": 0.486475,
+      "end": 0.574046,
+      "marker": 0.530261
+    },
+    {
+      "number": 5,
+      "name": "West Bend",
+      "start": 0.642419,
+      "end": 0.716818,
+      "marker": 0.679619
+    },
+    {
+      "number": 6,
+      "name": "Downhill",
+      "start": 0.772983,
+      "end": 0.865291,
+      "marker": 0.819137
+    }
+  ]
+}

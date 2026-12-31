@@ -1,0 +1,157 @@
+{
+  "name": "Autódromo José Carlos Pace",
+  "country": "BR",
+  "length": 4309,
+  "pitentry": 0.9088,
+  "pitexit": 0.2418,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Senna S",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.0719,
+      "marker": 0.0882,
+      "end": 0.0998
+    },
+    {
+      "number": 2,
+      "name": "Senna S",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.0998,
+      "marker": 0.1114,
+      "end": 0.1323
+    },
+    {
+      "number": 3,
+      "name": "Curva do Sol",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.1323,
+      "marker": 0.1532,
+      "end": 0.1694
+    },
+    {
+      "number": 4,
+      "name": "Descida do Lago",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.3203,
+      "marker": 0.3365,
+      "end": 0.3586
+    },
+    {
+      "number": 5,
+      "name": "Descida do Lago",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.3586,
+      "marker": 0.3806,
+      "end": 0.3968
+    },
+    {
+      "number": 6,
+      "name": "Ferradura",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.4665,
+      "marker": 0.4827,
+      "end": 0.4966
+    },
+    {
+      "number": 7,
+      "name": "Ferradura",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.4966,
+      "marker": 0.5106,
+      "end": 0.5268
+    },
+    {
+      "number": 8,
+      "name": "Laranjinha",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.5361,
+      "marker": 0.5523,
+      "end": 0.5663
+    },
+    {
+      "number": 9,
+      "name": "Pinheirinho",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.5663,
+      "marker": 0.5802,
+      "end": 0.5964
+    },
+    {
+      "number": 10,
+      "name": "Bico de Pato",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.6289,
+      "marker": 0.6452,
+      "end": 0.6707
+    },
+    {
+      "number": 11,
+      "name": "Mergulho",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.6707,
+      "marker": 0.6962,
+      "end": 0.7125
+    },
+    {
+      "number": 12,
+      "name": "Junção",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.745,
+      "marker": 0.7612,
+      "end": 0.7786
+    },
+    {
+      "number": 13,
+      "name": "Subida dos Boxes",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.7786,
+      "marker": 0.796,
+      "end": 0.8065
+    },
+    {
+      "number": 14,
+      "name": "Subida dos Boxes",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.8475,
+      "marker": 0.8517,
+      "end": 0.8526
+    },
+    {
+      "number": 15,
+      "name": "Arquibancadas",
+      "direction": 0,
+      "scale": 6,
+      "start": 0.9399,
+      "marker": 0.9422,
+      "end": 0.9445
+    }
+  ],
+  "straight": [
+    {
+      "name": "Reta dos Boxes",
+      "start": 0.9445,
+      "end": 0.0719
+    },
+    {
+      "name": "Reta Oposta",
+      "start": 0.1694,
+      "end": 0.3203
+    }
+  ]
+}

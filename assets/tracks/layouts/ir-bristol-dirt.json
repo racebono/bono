@@ -1,0 +1,32 @@
+{
+  "name": "Bristol Motor Speedway - Dirt - 2021",
+  "country": "USA",
+  "length": 828,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100242,
+      "end": 0.25,
+      "marker": 0.175121
+    },
+    {
+      "number": 2,
+      "start": 0.251208,
+      "end": 0.400966,
+      "marker": 0.326087
+    },
+    {
+      "number": 3,
+      "start": 0.601449,
+      "end": 0.751208,
+      "marker": 0.676329
+    },
+    {
+      "number": 4,
+      "start": 0.752415,
+      "end": 0.902174,
+      "marker": 0.827295
+    }
+  ]
+}

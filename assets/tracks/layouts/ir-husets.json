@@ -1,0 +1,32 @@
+{
+  "name": "Huset's Speedway",
+  "country": "USA",
+  "length": 424,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.082547,
+      "end": 0.233491,
+      "marker": 0.158019
+    },
+    {
+      "number": 2,
+      "start": 0.235849,
+      "end": 0.377358,
+      "marker": 0.306604
+    },
+    {
+      "number": 3,
+      "start": 0.549528,
+      "end": 0.735849,
+      "marker": 0.642689
+    },
+    {
+      "number": 4,
+      "start": 0.738208,
+      "end": 0.915094,
+      "marker": 0.826651
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "name": "Cadwell Park Circuit - Club",
+  "country": "England",
+  "length": 2359,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "The Hairpin",
+      "start": 0.074184,
+      "end": 0.124205,
+      "marker": 0.099195
+    },
+    {
+      "number": 2,
+      "name": "Coppice",
+      "start": 0.133531,
+      "end": 0.182281,
+      "marker": 0.157906
+    },
+    {
+      "number": 3,
+      "name": "Right-Hander Before Charlies",
+      "start": 0.214498,
+      "end": 0.266214,
+      "marker": 0.240356
+    },
+    {
+      "number": 4,
+      "name": "Charlies",
+      "start": 0.286138,
+      "end": 0.360322,
+      "marker": 0.32323
+    },
+    {
+      "number": 5,
+      "name": "Park",
+      "start": 0.589233,
+      "end": 0.659178,
+      "marker": 0.624205
+    },
+    {
+      "number": 6,
+      "name": "Chris Curve",
+      "start": 0.680373,
+      "end": 0.767274,
+      "marker": 0.723824
+    },
+    {
+      "number": 7,
+      "name": "Gooseneck",
+      "start": 0.784231,
+      "end": 0.869012,
+      "marker": 0.826621
+    },
+    {
+      "number": 8,
+      "name": "Mansfield",
+      "start": 0.907164,
+      "end": 0.949555,
+      "marker": 0.928359
+    },
+    {
+      "number": 9,
+      "name": "Right-Left After Mansfield",
+      "start": 0.951674,
+      "end": 0.997033,
+      "marker": 0.974354
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+{
+  "name": "Watkins Glen International - Short with Inner loop",
+  "length": 3893.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0706,
+      "end": 0.1053,
+      "marker": 0.088,
+      "number": 1
+    },
+    {
+      "start": 0.149,
+      "end": 0.2029,
+      "marker": 0.1759,
+      "number": 2
+    },
+    {
+      "start": 0.2106,
+      "end": 0.2543,
+      "marker": 0.2325,
+      "number": 3
+    },
+    {
+      "start": 0.2671,
+      "end": 0.3416,
+      "marker": 0.3044,
+      "number": 4
+    },
+    {
+      "start": 0.4547,
+      "end": 0.5112,
+      "marker": 0.4829,
+      "number": 5,
+      "name": "The Inner Loop"
+    },
+    {
+      "start": 0.5266,
+      "end": 0.6139,
+      "marker": 0.5702,
+      "number": 6,
+      "name": "The Outer Loop"
+    },
+    {
+      "start": 0.7552,
+      "end": 0.7912,
+      "marker": 0.7732,
+      "number": 8
+    },
+    {
+      "start": 0.8297,
+      "end": 0.8708,
+      "marker": 0.8502,
+      "number": 9
+    }
+  ]
+}

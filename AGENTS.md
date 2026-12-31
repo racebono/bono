@@ -48,31 +48,24 @@ test run. Report which tests you ran.
 
 ## Test features
 
-Run tests with the `vulkan` feature disabled unless the changes involve that
-feature or its backend behavior. It's enabled by default, so use `just test` for
-ordinary application tests: it builds the phonemizer and runs
-`cargo test -p bono --no-default-features`, passing any extra arguments on (for
-example `just test synthesizer -- --nocapture`). Prefer it over other commands,
-so every worktree builds the same dependencies and the build slots (below) stay
-warm.
-If other features are needed, enable them explicitly with `--features` while
-keeping Vulkan disabled.
-
-When changes involve Vulkan, also run relevant tests with it explicitly enabled,
-for example `just slot cargo test -p bono --no-default-features --features vulkan`.
-Report any missing SDK or hardware that prevents the relevant validation.
+Use `just test` for ordinary application tests: it builds the phonemizer and runs
+`cargo test -p bono`, passing any extra arguments on (for example
+`just test synthesizer -- --nocapture`). Prefer it over other commands, so every
+worktree builds the same dependencies and the build slots (below) stay warm.
+Enable optional features (such as `all-languages`) explicitly with `--features`
+when the change involves them.
 
 ## Windows build and test paths
 
 Plan build and test commands for Windows path-length limits. Cargo's native
-dependencies (including whisper.cpp/ggml and SDL) create deeply nested build
+dependencies (including SDL and espeak-ng) create deeply nested build
 directories; a long checkout or worktree path can cause maximum-path errors,
 including the 260-character limit in some native build tools. `cargo check` and
 `cargo test` can also trigger these native builds.
 
 - On Windows, run Cargo build, check, test, and packaging commands through a
   build slot: `just test`, or `just slot <command>` for anything else (for
-  example `just slot cargo check -p bono --no-default-features`).
+  example `just slot cargo check -p bono`).
   `scripts/slot.ps1` locks a free slot, points its short symlink
   (`<root>\slotN`) at this worktree, and runs the command there with the slot's
   target directory (`<root>\slotN-t`). The root is `BONO_SLOT_ROOT`
@@ -90,8 +83,8 @@ including the 260-character limit in some native build tools. `cargo check` and
   `README.md`. Building other features in a slot rebuilds the affected
   dependencies there, so keep to `just test` when it covers the change.
 - Keep the repository's Ninja configuration in `.cargo/config.toml` and ensure
-  Ninja is on `PATH`. It avoids the known MSBuild FileTracker path-length issue
-  in Whisper's Vulkan build; do not switch to MSBuild to work around a failure.
+  Ninja is on `PATH`. It avoids MSBuild FileTracker path-length issues in native
+  CMake builds; do not switch to MSBuild to work around a failure.
 - If a path-length error remains, inspect the failing path. A short target
   directory does not shorten dependency source/cache or checkout paths; use a
   shorter checkout or Cargo cache location when the symlink does not help.

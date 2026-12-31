@@ -5,7 +5,7 @@
 # A slot is a short symlink (<root>\slotN) pointing at the calling worktree, plus a target
 # directory (<root>\slotN-t) that stays between runs. Every worktree builds through the same
 # slot paths, so the dependencies built for one worktree are fresh for the next and only the
-# workspace crates are rebuilt. The short paths also keep native builds (whisper.cpp, SDL)
+# workspace crates are rebuilt. The short paths also keep native builds (SDL, espeak-ng)
 # under Windows' path-length limits.
 #
 # Slots are shared and long-lived: don't delete them as a task's temporary build paths.
@@ -131,6 +131,9 @@ try {
             $packages = $metadata.packages | ForEach-Object { '-p'; $_.name }
             Write-Host "slot: $slot last built another worktree; cleaning the workspace crates"
             cargo clean @packages
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            # `cargo clean -p` covers only the dev profile unless one is named
+            cargo clean --release @packages
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
         Set-Content -LiteralPath (Join-Path $root "$slot.owner") -Value $top

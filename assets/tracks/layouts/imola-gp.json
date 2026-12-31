@@ -1,0 +1,182 @@
+{
+  "name": "Autodromo Internazionale Enzo e Dino Ferrari",
+  "country": "IT",
+  "length": 4909,
+  "pitentry": 0.8897,
+  "pitexit": 0.1007,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.0583,
+      "marker": 0.0631,
+      "end": 0.0654
+    },
+    {
+      "number": 2,
+      "name": "Tamburello",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.1263,
+      "marker": 0.1406,
+      "end": 0.1467
+    },
+    {
+      "number": 3,
+      "name": "Tamburello",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.1467,
+      "marker": 0.1528,
+      "end": 0.1678
+    },
+    {
+      "number": 4,
+      "name": "Tamburello",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.1678,
+      "marker": 0.1813,
+      "end": 0.1956
+    },
+    {
+      "number": 5,
+      "name": "Villeneuve",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.2567,
+      "marker": 0.2709,
+      "end": 0.2796
+    },
+    {
+      "number": 6,
+      "name": "Villeneuve",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.2796,
+      "marker": 0.2882,
+      "end": 0.3025
+    },
+    {
+      "number": 7,
+      "name": "Tosa",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.3341,
+      "marker": 0.3483,
+      "end": 0.3626
+    },
+    {
+      "number": 8,
+      "direction": 1,
+      "scale": 6,
+      "start": 0.4202,
+      "marker": 0.4319,
+      "end": 0.4451
+    },
+    {
+      "number": 9,
+      "name": "Piratella",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.4592,
+      "marker": 0.4726,
+      "end": 0.4909
+    },
+    {
+      "number": 10,
+      "direction": 0,
+      "scale": 5,
+      "start": 0.4909,
+      "marker": 0.5093,
+      "end": 0.5337
+    },
+    {
+      "number": 11,
+      "name": "Acque Minerali",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.5694,
+      "marker": 0.5806,
+      "end": 0.5877
+    },
+    {
+      "number": 12,
+      "name": "Acque Minerali",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.5877,
+      "marker": 0.5948,
+      "end": 0.5983
+    },
+    {
+      "number": 13,
+      "name": "Variante Alta",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.6747,
+      "marker": 0.6824,
+      "end": 0.6855
+    },
+    {
+      "number": 14,
+      "name": "Variante Alta",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.6855,
+      "marker": 0.6885,
+      "end": 0.7028
+    },
+    {
+      "number": 15,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.7401,
+      "marker": 0.7537,
+      "end": 0.7814
+    },
+    {
+      "number": 16,
+      "direction": 1,
+      "scale": 5,
+      "start": 0.7814,
+      "marker": 0.8046,
+      "end": 0.823
+    },
+    {
+      "number": 17,
+      "name": "Rivazza 1",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.823,
+      "marker": 0.8413,
+      "end": 0.8546
+    },
+    {
+      "number": 18,
+      "name": "Rivazza 2",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.8546,
+      "marker": 0.8678,
+      "end": 0.8821
+    },
+    {
+      "number": 19,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.9269,
+      "marker": 0.9411,
+      "end": 0.9456
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9456,
+      "end": 0.0583
+    }
+  ]
+}

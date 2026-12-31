@@ -1,0 +1,78 @@
+{
+  "name": "Circuit des 24 Heures du Mans - Historic",
+  "country": "France",
+  "length": 13500,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Dunlop Curve",
+      "start": 0.028148,
+      "end": 0.057037,
+      "marker": 0.042593
+    },
+    {
+      "number": 2,
+      "name": "Dunlop Chicane",
+      "start": 0.06037,
+      "end": 0.072963,
+      "marker": 0.066667
+    },
+    {
+      "number": 3,
+      "name": "The Esses",
+      "start": 0.078519,
+      "end": 0.125926,
+      "marker": 0.102222
+    },
+    {
+      "number": 4,
+      "name": "Tertre Rouge",
+      "start": 0.137037,
+      "end": 0.151852,
+      "marker": 0.144444
+    },
+    {
+      "number": 5,
+      "name": "Mulsanne",
+      "start": 0.550296,
+      "end": 0.576296,
+      "marker": 0.563296
+    },
+    {
+      "number": 6,
+      "name": "Indianapolis",
+      "start": 0.704444,
+      "end": 0.72963,
+      "marker": 0.717037
+    },
+    {
+      "number": 7,
+      "name": "Arnage",
+      "start": 0.740741,
+      "end": 0.751852,
+      "marker": 0.746296
+    },
+    {
+      "number": 8,
+      "name": "Porsche Curves",
+      "start": 0.838296,
+      "end": 0.923704,
+      "marker": 0.881
+    },
+    {
+      "number": 9,
+      "name": "The First Ford Chicane",
+      "start": 0.971556,
+      "end": 0.981481,
+      "marker": 0.976519
+    },
+    {
+      "number": 10,
+      "name": "The Second Ford Chicane",
+      "start": 0.981556,
+      "end": 0.992963,
+      "marker": 0.987259
+    }
+  ]
+}

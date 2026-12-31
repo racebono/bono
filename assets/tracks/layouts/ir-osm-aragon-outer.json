@@ -1,0 +1,108 @@
+{
+  "name": "MotorLand Aragón - Outer",
+  "length": 4888.4,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.2727,
+      "marker": 0.317,
+      "end": 0.321,
+      "direction": 0,
+      "scale": 3,
+      "name": "Variante FIM"
+    },
+    {
+      "number": 2,
+      "start": 0.3261,
+      "marker": 0.3311,
+      "end": 0.3391,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.4599,
+      "marker": 0.4659,
+      "end": 0.472,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.4901,
+      "marker": 0.4971,
+      "end": 0.5203,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.5454,
+      "marker": 0.5515,
+      "end": 0.5666,
+      "direction": 1,
+      "scale": 3,
+      "name": "Curva Carlos Checa"
+    },
+    {
+      "number": 6,
+      "start": 0.6058,
+      "marker": 0.6149,
+      "end": 0.6219,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.635,
+      "marker": 0.6461,
+      "end": 0.6541,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.6722,
+      "marker": 0.6773,
+      "end": 0.7054,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.7085,
+      "marker": 0.7266,
+      "end": 0.7356,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.791,
+      "marker": 0.798,
+      "end": 0.8071,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.8121,
+      "marker": 0.8161,
+      "end": 0.8665,
+      "direction": 0,
+      "scale": 1,
+      "name": "Curva Marc Márquez"
+    },
+    {
+      "number": 12,
+      "start": 0.8715,
+      "marker": 0.8896,
+      "end": 0.8987,
+      "direction": 0,
+      "scale": 4
+    }
+  ],
+  "pitentry": 0.3592,
+  "pitexit": 0.5171
+}

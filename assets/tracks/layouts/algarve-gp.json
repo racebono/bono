@@ -1,0 +1,150 @@
+{
+  "name": "Algarve International Circuit",
+  "country": "PT",
+  "length": 4653,
+  "pitentry": 0.8612,
+  "pitexit": 0.0686,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Primeira",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.0731,
+      "marker": 0.0881,
+      "end": 0.1032
+    },
+    {
+      "number": 2,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.1075,
+      "marker": 0.1225,
+      "end": 0.1375
+    },
+    {
+      "number": 3,
+      "name": "Lagos",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.1429,
+      "marker": 0.158,
+      "end": 0.1725
+    },
+    {
+      "number": 4,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.1725,
+      "marker": 0.187,
+      "end": 0.202
+    },
+    {
+      "number": 5,
+      "name": "Torre VIP",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.2987,
+      "marker": 0.3138,
+      "end": 0.3288
+    },
+    {
+      "number": 6,
+      "direction": 0,
+      "scale": 4,
+      "start": 0.3525,
+      "marker": 0.3675,
+      "end": 0.3906
+    },
+    {
+      "number": 7,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.3906,
+      "marker": 0.4137,
+      "end": 0.4304
+    },
+    {
+      "number": 8,
+      "name": "Samsung",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.4304,
+      "marker": 0.447,
+      "end": 0.4621
+    },
+    {
+      "number": 9,
+      "name": "Craig Jones",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.5136,
+      "marker": 0.5287,
+      "end": 0.5429
+    },
+    {
+      "number": 10,
+      "name": "Portimão",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.5609,
+      "marker": 0.576,
+      "end": 0.5846
+    },
+    {
+      "number": 11,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.5846,
+      "marker": 0.5932,
+      "end": 0.6076
+    },
+    {
+      "number": 12,
+      "direction": 0,
+      "scale": 4,
+      "start": 0.6233,
+      "marker": 0.6383,
+      "end": 0.6533
+    },
+    {
+      "number": 13,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.6727,
+      "marker": 0.6877,
+      "end": 0.7028
+    },
+    {
+      "number": 14,
+      "name": "Sagres",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.7264,
+      "marker": 0.735,
+      "end": 0.7672
+    },
+    {
+      "number": 15,
+      "name": "Galp",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.7973,
+      "marker": 0.8317,
+      "end": 0.8747
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.8747,
+      "end": 0.0731
+    },
+    {
+      "name": "Back Straight",
+      "start": 0.202,
+      "end": 0.2987
+    }
+  ]
+}

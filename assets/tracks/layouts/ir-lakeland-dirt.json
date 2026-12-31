@@ -1,0 +1,32 @@
+{
+  "name": "USA International Speedway - Dirt",
+  "country": "USA",
+  "length": 973,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099692,
+      "end": 0.248715,
+      "marker": 0.174203
+    },
+    {
+      "number": 2,
+      "start": 0.249743,
+      "end": 0.398767,
+      "marker": 0.324255
+    },
+    {
+      "number": 3,
+      "start": 0.59815,
+      "end": 0.747174,
+      "marker": 0.672662
+    },
+    {
+      "number": 4,
+      "start": 0.748201,
+      "end": 0.897225,
+      "marker": 0.822713
+    }
+  ]
+}

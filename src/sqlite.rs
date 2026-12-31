@@ -201,13 +201,26 @@ fn worker(
     start: tokio::sync::oneshot::Sender<rusqlite::Result<OpenConnection>>,
 ) {
     let conn = (|| {
-        let conn = rusqlite::Connection::open_with_flags((*path).as_ref(), flags)?;
+        let conn = if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
+            rusqlite::Connection::open_with_flags((*path).as_ref(), flags)?
+        } else {
+            bono_sim::recorder::ensure_vfs()
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            rusqlite::Connection::open_with_flags_and_vfs(
+                (*path).as_ref(),
+                flags,
+                bono_vfs::VFS_NAME,
+            )?
+        };
         if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
         } else {
             // The writer can briefly hold the database (a checkpoint, clearing it): wait for it
             conn.busy_timeout(Duration::from_secs(1))?;
+            // The default 2 MiB cache is smaller than one 8 MiB BONOVFS1 chunk
+            conn.pragma_update(None, "cache_size", -16_384)?;
+            conn.pragma_update(None, "temp_store", "MEMORY")?;
         }
         Ok(conn)
     })();
@@ -253,3 +266,86 @@ type Task = Box<
         + Send
         + 'static,
 >;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bono_sim::{
+        recorder::{Recorder, latest_recording},
+        sql,
+        sys::{bono_session_info, bono_standing, bono_telemetry},
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reads_bvfs_container_and_legacy_plain_db() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. bvfs container written by Recorder
+        let bvfs_dir = dir.path().join("bvfs");
+        let recorder = Recorder::new(&bvfs_dir).unwrap();
+        let mut session = bono_session_info::default();
+        session.session_time = Some(10.0).into();
+        session.track = Some("Spa".to_owned()).into();
+        session.session_type = Some("race".to_owned()).into();
+        let mut standing = bono_standing::default();
+        standing.vehicle_id = Some(1).into();
+        standing.is_player = Some(true).into();
+        recorder.push_scoring(session, vec![standing]);
+        let mut telem = bono_telemetry::default();
+        telem.vehicle_id = Some(1).into();
+        telem.session_time = Some(10.0).into();
+        assert!(recorder.wants_telemetry(1, 10.0, 0.0));
+        recorder.push_telemetry(&telem);
+        recorder.flush();
+        let bvfs_path = latest_recording(&bvfs_dir).unwrap();
+        drop(recorder);
+        assert!(std::fs::read(&bvfs_path).unwrap().starts_with(b"BONOVFS1"));
+
+        // 2. Legacy plain SQLite file
+        let plain_path = dir.path().join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&plain_path).unwrap();
+            sql::create_tables(&conn).unwrap();
+            sql::begin_epoch(&conn, 1, sql::EpochReason::Start).unwrap();
+            conn.execute(
+                "INSERT INTO telemetry (epoch, vehicle_id, is_player, session_time) VALUES (1, 1, 1, 10.0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session (epoch, track, session_type, session_time) VALUES (1, 'Spa', 'race', 10.0)",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            std::fs::read(&plain_path)
+                .unwrap()
+                .starts_with(b"SQLite format 3\0")
+        );
+
+        for path in [bvfs_path, plain_path] {
+            // Database::read_only (sqlite.rs)
+            let db = Database::read_only(Arc::new(path.clone()));
+            let conn = db.open().await.unwrap();
+            let count: i64 = conn
+                .run(|c| c.query_row("SELECT count(*) FROM telemetry", [], |r| r.get(0)))
+                .await
+                .unwrap();
+            assert_eq!(count, 1, "sqlite.rs failed on {}", path.display());
+            drop(conn);
+
+            // spotter::open (bvfs read-only + 1s busy timeout)
+            let sconn = crate::spotter::open(&path).unwrap();
+            let scount: i64 = sconn
+                .query_row("SELECT count(*) FROM telemetry", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(scount, 1, "spotter::open failed on {}", path.display());
+            drop(sconn);
+
+            // replay::list (timeline::open + ATTACH ?mode=ro&vfs=bvfs)
+            let listing = crate::sim::replay::list(&path).unwrap();
+            assert!(listing.contains("Spa"), "replay list failed on {}: {listing}", path.display());
+        }
+    }
+}

@@ -1,0 +1,72 @@
+{
+  "name": "Circuit Zandvoort - 2019 - Grand Prix",
+  "length": 4249.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0871,
+      "end": 0.12,
+      "marker": 0.1036,
+      "number": 1,
+      "name": "Tarzanbocht"
+    },
+    {
+      "start": 0.1695,
+      "end": 0.1836,
+      "marker": 0.1766,
+      "number": 2
+    },
+    {
+      "start": 0.2024,
+      "end": 0.2283,
+      "marker": 0.2153,
+      "number": 3,
+      "name": "Hugenholtzbocht"
+    },
+    {
+      "start": 0.3907,
+      "end": 0.4636,
+      "marker": 0.4272,
+      "number": 4,
+      "name": "Scheivlak"
+    },
+    {
+      "start": 0.4801,
+      "end": 0.506,
+      "marker": 0.493,
+      "number": 5
+    },
+    {
+      "start": 0.5366,
+      "end": 0.5625,
+      "marker": 0.5495,
+      "number": 6
+    },
+    {
+      "start": 0.5931,
+      "end": 0.6237,
+      "marker": 0.6084,
+      "number": 7
+    },
+    {
+      "start": 0.7296,
+      "end": 0.7649,
+      "marker": 0.7472,
+      "number": 8,
+      "name": "The Chicane"
+    },
+    {
+      "start": 0.819,
+      "end": 0.8449,
+      "marker": 0.8319,
+      "number": 9
+    },
+    {
+      "start": 0.8755,
+      "end": 0.9273,
+      "marker": 0.9014,
+      "number": 10,
+      "name": "Luyendykbocht"
+    }
+  ]
+}

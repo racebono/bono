@@ -1,0 +1,32 @@
+{
+  "name": "Iowa Speedway - Legends - 2011",
+  "country": "USA",
+  "length": 198,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.10101,
+      "end": 0.252525,
+      "marker": 0.176768
+    },
+    {
+      "number": 2,
+      "start": 0.257576,
+      "end": 0.40404,
+      "marker": 0.330808
+    },
+    {
+      "number": 3,
+      "start": 0.606061,
+      "end": 0.757576,
+      "marker": 0.681818
+    },
+    {
+      "number": 4,
+      "start": 0.762626,
+      "end": 0.909091,
+      "marker": 0.835859
+    }
+  ]
+}

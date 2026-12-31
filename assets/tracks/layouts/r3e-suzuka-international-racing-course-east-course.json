@@ -1,0 +1,46 @@
+{
+  "name": "Suzuka International Racing Course - East Course",
+  "length": 2218.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.2705,
+      "end": 0.3607,
+      "marker": 0.3156,
+      "number": 1
+    },
+    {
+      "start": 0.3652,
+      "end": 0.4283,
+      "marker": 0.3968,
+      "number": 2
+    },
+    {
+      "start": 0.4689,
+      "end": 0.5888,
+      "marker": 0.5289,
+      "number": 3,
+      "name": "First Esses"
+    },
+    {
+      "start": 0.5893,
+      "end": 0.7304,
+      "marker": 0.6599,
+      "number": 4,
+      "name": "Second Esses"
+    },
+    {
+      "start": 0.7574,
+      "end": 0.8296,
+      "marker": 0.7935,
+      "number": 5,
+      "name": "Dunlop Curve"
+    },
+    {
+      "start": 0.8318,
+      "end": 0.9423,
+      "marker": 0.8871,
+      "number": 9
+    }
+  ]
+}

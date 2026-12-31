@@ -1,0 +1,122 @@
+{
+  "name": "Miami International Autodrome - Grand Prix",
+  "country": "USA",
+  "length": 5338,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.064444,
+      "end": 0.0858,
+      "marker": 0.075122
+    },
+    {
+      "number": 2,
+      "start": 0.086175,
+      "end": 0.103035,
+      "marker": 0.094605
+    },
+    {
+      "number": 3,
+      "start": 0.104159,
+      "end": 0.163357,
+      "marker": 0.133758
+    },
+    {
+      "number": 4,
+      "start": 0.200075,
+      "end": 0.228363,
+      "marker": 0.214219
+    },
+    {
+      "number": 5,
+      "start": 0.22855,
+      "end": 0.256088,
+      "marker": 0.242319
+    },
+    {
+      "number": 6,
+      "start": 0.263582,
+      "end": 0.281004,
+      "marker": 0.272293
+    },
+    {
+      "number": 7,
+      "start": 0.286624,
+      "end": 0.299363,
+      "marker": 0.292994
+    },
+    {
+      "number": 8,
+      "start": 0.302735,
+      "end": 0.315099,
+      "marker": 0.308917
+    },
+    {
+      "number": 9,
+      "start": 0.393406,
+      "end": 0.42057,
+      "marker": 0.406988
+    },
+    {
+      "number": 10,
+      "start": 0.45148,
+      "end": 0.481454,
+      "marker": 0.466467
+    },
+    {
+      "number": 11,
+      "start": 0.578868,
+      "end": 0.59142,
+      "marker": 0.585144
+    },
+    {
+      "number": 12,
+      "start": 0.595916,
+      "end": 0.615774,
+      "marker": 0.605845
+    },
+    {
+      "number": 13,
+      "start": 0.623642,
+      "end": 0.636943,
+      "marker": 0.630292
+    },
+    {
+      "number": 14,
+      "start": 0.63713,
+      "end": 0.647059,
+      "marker": 0.642094
+    },
+    {
+      "number": 15,
+      "start": 0.647246,
+      "end": 0.654927,
+      "marker": 0.651087
+    },
+    {
+      "number": 16,
+      "start": 0.658486,
+      "end": 0.670476,
+      "marker": 0.664481
+    },
+    {
+      "number": 17,
+      "start": 0.895466,
+      "end": 0.915886,
+      "marker": 0.905676
+    },
+    {
+      "number": 18,
+      "start": 0.92825,
+      "end": 0.955039,
+      "marker": 0.941645
+    },
+    {
+      "number": 19,
+      "start": 0.966092,
+      "end": 0.993818,
+      "marker": 0.979955
+    }
+  ]
+}

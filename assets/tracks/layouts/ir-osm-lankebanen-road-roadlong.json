@@ -1,0 +1,63 @@
+{
+  "name": "Lånkebanen (Hell RX) - Road Long",
+  "length": 932.2,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9518,
+      "marker": 0.0464,
+      "end": 0.0727,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.1209,
+      "marker": 0.1578,
+      "end": 0.2103,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.2209,
+      "marker": 0.3628,
+      "end": 0.447,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.5048,
+      "marker": 0.5206,
+      "end": 0.5469,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.5784,
+      "marker": 0.6152,
+      "end": 0.6415,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.6521,
+      "marker": 0.7046,
+      "end": 0.752,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.8414,
+      "marker": 0.8782,
+      "end": 0.8887,
+      "direction": 1,
+      "scale": 4
+    }
+  ]
+}

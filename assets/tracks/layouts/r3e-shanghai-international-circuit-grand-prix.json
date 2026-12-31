@@ -1,0 +1,103 @@
+{
+  "name": "Shanghai International Circuit - Grand Prix",
+  "length": 5451.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0862,
+      "end": 0.1284,
+      "marker": 0.1073,
+      "number": 1
+    },
+    {
+      "start": 0.1293,
+      "end": 0.1523,
+      "marker": 0.1408,
+      "number": 2
+    },
+    {
+      "start": 0.1532,
+      "end": 0.177,
+      "marker": 0.1651,
+      "number": 3
+    },
+    {
+      "start": 0.1779,
+      "end": 0.2,
+      "marker": 0.189,
+      "number": 4
+    },
+    {
+      "start": 0.233,
+      "end": 0.2614,
+      "marker": 0.2472,
+      "number": 5
+    },
+    {
+      "start": 0.2788,
+      "end": 0.31,
+      "marker": 0.2944,
+      "number": 6
+    },
+    {
+      "start": 0.344,
+      "end": 0.4063,
+      "marker": 0.3751,
+      "number": 7
+    },
+    {
+      "start": 0.4137,
+      "end": 0.4559,
+      "marker": 0.4348,
+      "number": 8
+    },
+    {
+      "start": 0.4605,
+      "end": 0.4816,
+      "marker": 0.471,
+      "number": 9
+    },
+    {
+      "start": 0.4852,
+      "end": 0.5017,
+      "marker": 0.4935,
+      "number": 10
+    },
+    {
+      "start": 0.5696,
+      "end": 0.5852,
+      "marker": 0.5774,
+      "number": 11
+    },
+    {
+      "start": 0.587,
+      "end": 0.6026,
+      "marker": 0.5948,
+      "number": 12
+    },
+    {
+      "start": 0.6091,
+      "end": 0.6632,
+      "marker": 0.6361,
+      "number": 13
+    },
+    {
+      "start": 0.8787,
+      "end": 0.8943,
+      "marker": 0.8865,
+      "number": 14
+    },
+    {
+      "start": 0.8971,
+      "end": 0.9099,
+      "marker": 0.9035,
+      "number": 15
+    },
+    {
+      "start": 0.9484,
+      "end": 0.965,
+      "marker": 0.9567,
+      "number": 16
+    }
+  ]
+}

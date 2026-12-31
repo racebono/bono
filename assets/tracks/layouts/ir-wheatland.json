@@ -1,0 +1,32 @@
+{
+  "name": "Lucas Oil Speedway - Dirt Oval",
+  "country": "USA",
+  "length": 562,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.064057,
+      "end": 0.229537,
+      "marker": 0.146797
+    },
+    {
+      "number": 2,
+      "start": 0.231317,
+      "end": 0.411032,
+      "marker": 0.321174
+    },
+    {
+      "number": 3,
+      "start": 0.576512,
+      "end": 0.708185,
+      "marker": 0.642349
+    },
+    {
+      "number": 4,
+      "start": 0.709964,
+      "end": 0.873665,
+      "marker": 0.791815
+    }
+  ]
+}

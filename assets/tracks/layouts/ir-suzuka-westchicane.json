@@ -1,0 +1,62 @@
+{
+  "name": "Suzuka International Racing Course - West w/chicane",
+  "country": "Japan",
+  "length": 3443,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "130R",
+      "start": 0.139413,
+      "end": 0.185884,
+      "marker": 0.162649
+    },
+    {
+      "number": 2,
+      "start": 0.252687,
+      "end": 0.272727,
+      "marker": 0.262707
+    },
+    {
+      "number": 3,
+      "start": 0.273018,
+      "end": 0.295091,
+      "marker": 0.284055
+    },
+    {
+      "number": 4,
+      "name": "Degner 1",
+      "start": 0.358699,
+      "end": 0.387453,
+      "marker": 0.373076
+    },
+    {
+      "number": 5,
+      "name": "Degner 2",
+      "start": 0.413302,
+      "end": 0.436538,
+      "marker": 0.42492
+    },
+    {
+      "number": 6,
+      "name": "The Hairpin",
+      "start": 0.537322,
+      "end": 0.574789,
+      "marker": 0.556056
+    },
+    {
+      "number": 7,
+      "name": "The Chicane",
+      "start": 0.612838,
+      "end": 0.658437,
+      "marker": 0.635638
+    },
+    {
+      "number": 8,
+      "name": "Spoon Curve",
+      "start": 0.799593,
+      "end": 0.900378,
+      "marker": 0.849985
+    }
+  ]
+}

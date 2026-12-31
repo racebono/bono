@@ -1,0 +1,131 @@
+{
+  "name": "Fuji Speedway",
+  "country": "JP",
+  "length": 4563,
+  "pitentry": 0.8744,
+  "pitexit": 0.1576,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "TGR Corner",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.1609,
+      "marker": 0.1686,
+      "end": 0.1818
+    },
+    {
+      "number": 2,
+      "name": "Coca-Cola Corner",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.1983,
+      "marker": 0.206,
+      "end": 0.2104
+    },
+    {
+      "number": 3,
+      "name": "Coca-Cola Corner",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.2861,
+      "marker": 0.2916,
+      "end": 0.3037
+    },
+    {
+      "number": 4,
+      "name": "100R",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.318,
+      "marker": 0.3904,
+      "end": 0.408
+    },
+    {
+      "number": 6,
+      "name": "Advan Corner",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.4376,
+      "marker": 0.4453,
+      "end": 0.4816
+    },
+    {
+      "number": 7,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.5024,
+      "marker": 0.5156,
+      "end": 0.5233
+    },
+    {
+      "number": 8,
+      "name": "300R",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.5529,
+      "marker": 0.5683,
+      "end": 0.5716
+    },
+    {
+      "number": 9,
+      "name": "Dunlop Corner",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.621,
+      "marker": 0.6276,
+      "end": 0.6331
+    },
+    {
+      "number": 10,
+      "name": "Dunlop Corner",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.6353,
+      "marker": 0.6419,
+      "end": 0.6496
+    },
+    {
+      "number": 11,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.6518,
+      "marker": 0.6595,
+      "end": 0.6638
+    },
+    {
+      "number": 13,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.6715,
+      "marker": 0.6913,
+      "end": 0.7089
+    },
+    {
+      "number": 15,
+      "name": "GR Supra Corner",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.7122,
+      "marker": 0.7561,
+      "end": 0.7649
+    },
+    {
+      "number": 16,
+      "name": "Panasonic Corner",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.7868,
+      "marker": 0.822,
+      "end": 0.8285
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.8285,
+      "end": 0.1609
+    }
+  ]
+}

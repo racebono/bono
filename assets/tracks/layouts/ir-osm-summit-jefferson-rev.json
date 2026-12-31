@@ -1,0 +1,65 @@
+{
+  "name": "Summit Point Raceway - Jefferson Reverse",
+  "length": 1708.9,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1549,
+      "marker": 0.1894,
+      "end": 0.2123,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.2209,
+      "marker": 0.2381,
+      "end": 0.2525,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.2582,
+      "marker": 0.2697,
+      "end": 0.2984,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.3012,
+      "marker": 0.3213,
+      "end": 0.4361,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.5394,
+      "marker": 0.5595,
+      "end": 0.5996,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.7804,
+      "marker": 0.789,
+      "end": 0.7976,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.832,
+      "marker": 0.9095,
+      "end": 0.941,
+      "direction": 0,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.9456,
+  "pitexit": 0.0544
+}

@@ -1,0 +1,121 @@
+{
+  "name": "New Hampshire Motor Speedway - Road Course",
+  "length": 2452.3,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0806,
+      "marker": 0.1007,
+      "end": 0.1451,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.1491,
+      "marker": 0.1592,
+      "end": 0.1672,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.1733,
+      "marker": 0.1995,
+      "end": 0.2377,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.3405,
+      "marker": 0.3485,
+      "end": 0.3949,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.4735,
+      "marker": 0.5238,
+      "end": 0.5923,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.5964,
+      "marker": 0.6044,
+      "end": 0.6145,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.6387,
+      "marker": 0.6447,
+      "end": 0.6628,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.6669,
+      "marker": 0.6769,
+      "end": 0.7233,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.7273,
+      "marker": 0.7454,
+      "end": 0.7636,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.7857,
+      "marker": 0.816,
+      "end": 0.82,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.822,
+      "marker": 0.828,
+      "end": 0.8321,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.8341,
+      "marker": 0.8421,
+      "end": 0.8623,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 13,
+      "start": 0.8824,
+      "marker": 0.9026,
+      "end": 0.9127,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 14,
+      "start": 0.9207,
+      "marker": 0.9288,
+      "end": 0.9348,
+      "direction": 0,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.875,
+  "pitexit": 0.127
+}

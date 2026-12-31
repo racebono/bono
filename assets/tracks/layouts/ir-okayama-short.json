@@ -1,0 +1,56 @@
+{
+  "name": "Okayama International Circuit - Short",
+  "country": "Japan",
+  "length": 1929,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "First Corner",
+      "start": 0.07776,
+      "end": 0.191809,
+      "marker": 0.134785
+    },
+    {
+      "number": 2,
+      "start": 0.218218,
+      "end": 0.299514,
+      "marker": 0.258866
+    },
+    {
+      "number": 3,
+      "name": "Piper",
+      "start": 0.300674,
+      "end": 0.370352,
+      "marker": 0.335513
+    },
+    {
+      "number": 4,
+      "name": "Redman Corner",
+      "start": 0.460602,
+      "end": 0.528771,
+      "marker": 0.494686
+    },
+    {
+      "number": 5,
+      "name": "Hobbs",
+      "start": 0.53218,
+      "end": 0.614308,
+      "marker": 0.573244
+    },
+    {
+      "number": 6,
+      "name": "Mike Knight Corner",
+      "start": 0.656747,
+      "end": 0.728975,
+      "marker": 0.692861
+    },
+    {
+      "number": 7,
+      "name": "Last Corner",
+      "start": 0.742297,
+      "end": 0.834505,
+      "marker": 0.788401
+    }
+  ]
+}

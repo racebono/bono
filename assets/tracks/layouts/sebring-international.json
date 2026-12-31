@@ -1,0 +1,210 @@
+{
+  "name": "Sebring International Raceway",
+  "country": "US",
+  "length": 6019,
+  "pitentry": 0.9808,
+  "pitexit": 0.072,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.0797,
+      "marker": 0.0882,
+      "end": 0.1095
+    },
+    {
+      "number": 2,
+      "name": "Kristensen",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.1649,
+      "marker": 0.1709,
+      "end": 0.1777
+    },
+    {
+      "number": 3,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.1794,
+      "marker": 0.1837,
+      "end": 0.1888
+    },
+    {
+      "number": 4,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.1939,
+      "marker": 0.2067,
+      "end": 0.2135
+    },
+    {
+      "number": 5,
+      "name": "Gurney Bend",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.2195,
+      "marker": 0.2229,
+      "end": 0.2272
+    },
+    {
+      "number": 7,
+      "name": "The Hairpin",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.3448,
+      "marker": 0.3499,
+      "end": 0.3567
+    },
+    {
+      "number": 8,
+      "name": "Fangio Chicane",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.3584,
+      "marker": 0.361,
+      "end": 0.3636
+    },
+    {
+      "number": 9,
+      "name": "Fangio Chicane",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.3653,
+      "marker": 0.3704,
+      "end": 0.3781
+    },
+    {
+      "name": "Fangio Exit",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.3883,
+      "marker": 0.3917,
+      "end": 0.4011
+    },
+    {
+      "name": "Cunningham Approach",
+      "direction": 0,
+      "scale": 5,
+      "start": 0.4232,
+      "marker": 0.4318,
+      "end": 0.4377
+    },
+    {
+      "number": 10,
+      "name": "Cunningham Corner",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.4803,
+      "marker": 0.4855,
+      "end": 0.4948
+    },
+    {
+      "number": 11,
+      "name": "Collier Curve",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.4991,
+      "marker": 0.5025,
+      "end": 0.5076
+    },
+    {
+      "number": 12,
+      "name": "Collier Curve",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.511,
+      "marker": 0.5179,
+      "end": 0.5247
+    },
+    {
+      "name": "Tower Approach",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.54,
+      "marker": 0.5434,
+      "end": 0.5477
+    },
+    {
+      "number": 13,
+      "name": "Tower Turn",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.563,
+      "marker": 0.5716,
+      "end": 0.5792
+    },
+    {
+      "number": 14,
+      "name": "Bishop Bend",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.6389,
+      "marker": 0.6432,
+      "end": 0.6474
+    },
+    {
+      "name": "Gendebien Bend",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.6662,
+      "marker": 0.6687,
+      "end": 0.6721
+    },
+    {
+      "number": 15,
+      "name": "Le Mans Corner",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.6935,
+      "marker": 0.7062,
+      "end": 0.7105
+    },
+    {
+      "name": "Ulmann Entry",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.7156,
+      "marker": 0.7199,
+      "end": 0.7241
+    },
+    {
+      "number": 16,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.7369,
+      "marker": 0.742,
+      "end": 0.7514
+    },
+    {
+      "name": "Ulmann Kink",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.9014,
+      "marker": 0.904,
+      "end": 0.91
+    },
+    {
+      "number": 17,
+      "name": "Sunset Bend",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.9202,
+      "marker": 0.95,
+      "end": 0.9611
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9611,
+      "end": 0.0797
+    },
+    {
+      "name": "Ulmann Straight",
+      "start": 0.7514,
+      "end": 0.9202
+    }
+  ]
+}

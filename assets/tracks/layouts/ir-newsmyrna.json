@@ -1,0 +1,32 @@
+{
+  "name": "New Smyrna Speedway",
+  "country": "USA",
+  "length": 781,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099872,
+      "end": 0.24968,
+      "marker": 0.174776
+    },
+    {
+      "number": 2,
+      "start": 0.25096,
+      "end": 0.399488,
+      "marker": 0.325224
+    },
+    {
+      "number": 3,
+      "start": 0.599232,
+      "end": 0.74904,
+      "marker": 0.674136
+    },
+    {
+      "number": 4,
+      "start": 0.75032,
+      "end": 0.898848,
+      "marker": 0.824584
+    }
+  ]
+}

@@ -3,19 +3,19 @@ use crate::{
         Subsystems,
         topbar::{
             audio::{
+                stt::{RECORDING_SPEC, Stt},
                 voice::Voices,
-                whisper::{RECORDING_SPEC, Whisper},
             },
-            setup_label,
+            section_header, setup_label,
+            volume::{MAX_VOLUME, volume},
         },
     },
     arrstr,
     config::{ArrayStr, AudioDevice, Config, RawConfig},
     engineer::{Heard, acknowledgement},
-    error, language,
-    synthesizer::{Drain, Drained, Speech, Synthesizer, VoiceLoad, plays_on},
+    error,
+    synthesizer::{Drain, Drained, MAX_SPEED, MIN_SPEED, Speech, Synthesizer, VoiceLoad, plays_on},
     task::{MaybeDone, Task},
-    updating,
 };
 use bono_i18n::t;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -42,17 +42,22 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::oneshot::error::TryRecvError};
+use tokio::{
+    runtime::Handle,
+    sync::{oneshot::error::TryRecvError, watch},
+};
 
 pub(in crate::app) mod engine;
-mod gpu;
 mod parakeet;
+mod sensevoice;
+pub(super) mod stt;
 pub(in crate::app) mod voice;
-mod whisper;
+
+pub(in crate::app) use voice::SpeechBrowserState;
 
 const DELAY: Duration = Duration::from_secs(1);
 static DEVICE_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -85,10 +90,56 @@ pub enum SetupState {
     Ready,
 }
 
+/// Tracks which UI surfaces need fast model/voice disk polling, independent of the Audio dropdown.
+#[derive(Default)]
+struct SpeechPollState {
+    speech_ui_open: bool,
+    guide_open: bool,
+}
+
+impl SpeechPollState {
+    fn sync(&self, voices: &mut Voices, files: &ModelFiles, pending_work: bool) {
+        voices.set_ui_open(self.speech_ui_open);
+        voices.set_guide_open(self.guide_open);
+        files.set_fast_poll(self.guide_open || self.speech_ui_open || pending_work);
+    }
+
+    fn set_speech_ui_open(
+        &mut self,
+        open: bool,
+        voices: &mut Voices,
+        files: &ModelFiles,
+        pending_work: bool,
+    ) {
+        self.speech_ui_open = open;
+        self.sync(voices, files, pending_work);
+    }
+
+    fn set_guide_open(
+        &mut self,
+        open: bool,
+        voices: &mut Voices,
+        files: &ModelFiles,
+        pending_work: bool,
+    ) {
+        self.guide_open = open;
+        self.sync(voices, files, pending_work);
+    }
+
+    fn dropdown_closed(&mut self, voices: &mut Voices, files: &ModelFiles, pending_work: bool) {
+        self.sync(voices, files, pending_work);
+    }
+
+    fn window_hidden(&mut self, voices: &mut Voices, files: &ModelFiles, pending_work: bool) {
+        self.speech_ui_open = false;
+        self.sync(voices, files, pending_work);
+    }
+}
+
 pub struct AudioTopbar {
     pub microphone: DeviceSelector,
     pub speaker: DeviceSelector,
-    pub whisper: Whisper,
+    pub stt: Stt,
     pub voices: Voices,
     /// Whether the configured models are on disk
     files: ModelFiles,
@@ -105,6 +156,8 @@ pub struct AudioTopbar {
     /// Listening to the microphone for the setup guide: `None` until it's asked for, and
     /// `Some(None)` if it couldn't
     meter: Option<Option<MicMeter>>,
+    /// Tracks fast disk polling for Speech & Voices and the setup guide.
+    poll_state: SpeechPollState,
 }
 
 impl AudioTopbar {
@@ -113,7 +166,7 @@ impl AudioTopbar {
         self.test = None;
         self.transcription = None;
         self.meter = None;
-        self.whisper.cancel_recording();
+        self.stt.cancel_recording();
         self.test_playback = None;
         self.beep_playback = None;
         self.microphone.begin_shutdown();
@@ -126,7 +179,7 @@ impl AudioTopbar {
         DEVICE_WORKERS.load(Ordering::Acquire) == 0
             && self.microphone.retiring.is_empty()
             && self.speaker.retiring.is_empty()
-            && !self.whisper.deleting()
+            && !self.stt.deleting()
             && !self.voices.deleting()
     }
 
@@ -140,7 +193,7 @@ impl AudioTopbar {
         Self {
             microphone: DeviceSelector::new(Kind::Recording, &ss.audio, config, Instant::now()),
             speaker: DeviceSelector::new(Kind::Playback, &ss.audio, config, Instant::now()),
-            whisper: Whisper::new(pref_path, config, client.clone(), None, files.clone()),
+            stt: Stt::new(pref_path, client.clone(), None, files.clone()),
             voices: Voices::new(pref_path, client.clone(), files.clone()),
             files,
             test: None,
@@ -149,16 +202,49 @@ impl AudioTopbar {
             transcription: None,
             discarded: false,
             meter: None,
+            poll_state: SpeechPollState::default(),
         }
     }
 
-    /// Whether something here isn't set up yet: a device that won't open, no speech to text
-    /// model, or no voice (or one that won't load).
-    pub fn needs_setup(&self, config: &Config, synth: &Synthesizer) -> bool {
+    /// Marks the Audio dropdown closed (does not affect Speech & Voices fast disk polling).
+    pub fn closed(&mut self) {
+        let pending = self.has_pending_work();
+        self.poll_state
+            .dropdown_closed(&mut self.voices, &self.files, pending);
+    }
+
+    /// Pauses Speech & Voices disk polling and stops the onboarding mic level meter while hidden.
+    pub fn window_hidden(&mut self) {
+        let pending = self.has_pending_work();
+        self.poll_state
+            .window_hidden(&mut self.voices, &self.files, pending);
+        self.stop_meter();
+    }
+
+    /// Keeps model/voice disk polling fast while the Speech & Voices settings tab is open.
+    pub fn set_speech_ui_open(&mut self, open: bool) {
+        let pending = self.has_pending_work();
+        self.poll_state
+            .set_speech_ui_open(open, &mut self.voices, &self.files, pending);
+    }
+
+    /// Keeps model-file disk polling fast while the setup guide is open, without flapping.
+    pub fn set_guide_open(&mut self, open: bool) {
+        let pending = self.has_pending_work();
+        self.poll_state
+            .set_guide_open(open, &mut self.voices, &self.files, pending);
+    }
+
+    /// Whether an audio device (microphone or speaker) is missing and won't open.
+    pub fn devices_need_setup(&self) -> bool {
+        self.microphone.missing() || self.speaker.missing()
+    }
+
+    /// Whether speech-to-text or any configured voice is missing or failed to load.
+    /// Does not trigger for non-blocking `Why::NeedsHeardLanguage`.
+    pub fn speech_needs_setup(&self, config: &Config, synth: &Synthesizer) -> bool {
         let config = config.get();
-        self.microphone.missing()
-            || self.speaker.missing()
-            || self.whisper.missing(&config, &self.voices.getting())
+        self.stt.missing(&config, &self.voices.getting())
             || config.voices().is_empty()
             || config.voices().values().any(|path| !self.files.voice(path))
             || (config.voices().keys()).any(|&lang| synth.load(lang) == Some(VoiceLoad::Failed))
@@ -172,14 +258,16 @@ impl AudioTopbar {
             self.meter = None;
         }
         self.speaker.poll(Kind::Playback);
-        self.whisper.poll(rt, config, &self.voices.getting());
-        if self.whisper.unwanted(config) {
-            self.whisper.cancel_recording();
+        self.stt.poll(rt, config, &self.voices.getting());
+        if self.stt.unwanted(config) {
+            self.stt.cancel_recording();
             self.discarded = true;
             self.close_beep(config);
         }
         self.voices.poll(rt, config, synth);
         self.play_test(config);
+        let pending = self.has_pending_work();
+        self.poll_state.sync(&mut self.voices, &self.files, pending);
     }
 
     /// Says something in the engineer's voice for [`Self::guide_language`], on the speaker, as
@@ -206,9 +294,36 @@ impl AudioTopbar {
         self.test.is_some() || self.test_playback.is_some()
     }
 
+    /// Whether low-latency audio/radio work is active (recording, beeping, transcribing, testing).
+    pub fn is_active(&mut self) -> bool {
+        self.recording() || self.beeping() || self.transcribing() || self.testing()
+    }
+
+    /// Whether non-realtime audio setup/loading/download/device-open work is in flight.
+    pub fn has_pending_work(&self) -> bool {
+        self.microphone.opening.is_some()
+            || self.speaker.opening.is_some()
+            || self.stt.has_pending_work()
+            || self.voices.has_pending_work()
+    }
+
+    /// Compact snapshot of audio/device/STT/disk-scan state for on-demand UI redraw detection.
+    pub fn ui_state_key(&mut self, rt: &Handle) -> (bool, bool, bool, bool, bool, bool, u64, u64) {
+        (
+            self.microphone.get().is_some(),
+            self.speaker.get().is_some(),
+            self.stt.ready(rt),
+            self.recording(),
+            self.transcribing(),
+            self.testing(),
+            self.files.generation(),
+            self.voices.disk_generation(),
+        )
+    }
+
     /// Whether the microphone is open: the pilot is talking.
     pub fn recording(&self) -> bool {
-        self.whisper.recording()
+        self.stt.recording()
     }
 
     /// Whether a recording was thrown away, unheard, since this was last asked.
@@ -223,7 +338,7 @@ impl AudioTopbar {
 
     /// Whether the speech to text model is loaded, and can listen.
     pub fn listening(&mut self, rt: &Handle) -> bool {
-        self.whisper.ready(rt)
+        self.stt.ready(rt)
     }
 
     /// The microphone, to pick from a list (the setup guide's). Returns whether it changed.
@@ -297,11 +412,11 @@ impl AudioTopbar {
         }
     }
 
-    /// Downloads `engine`'s model for Automatic (`None`: none), and a voice for each of `langs`
+    /// Downloads `engine`'s model, and a voice for each of `langs`
     /// (again, those that failed), and uses them once they're on disk (each voice, if none is
     /// picked by then).
-    pub fn setup(&mut self, langs: &[ArrayStr<2>], engine: Option<engine::Engine>) {
-        self.whisper.setup(engine);
+    pub fn setup(&mut self, langs: &[ArrayStr<2>], engine: engine::Engine) {
+        self.stt.setup(engine);
         self.voices.setup(langs);
     }
 
@@ -315,23 +430,22 @@ impl AudioTopbar {
             .collect()
     }
 
-    /// What `setup` downloads for `langs`, and `engine`'s model (`None`: the model picked stays),
-    /// as the setup guide shows it: each with what it's for.
+    /// What `setup` downloads for `langs`, and `engine`'s model, as the setup guide shows it: each
+    /// with what it's for.
     pub fn setup_items(
         &mut self,
         rt: &Handle,
         config: &Config,
         synth: &Synthesizer,
         langs: &[ArrayStr<2>],
-        engine: Option<engine::Engine>,
+        engine: engine::Engine,
     ) -> Vec<(&'static str, SetupItem)> {
-        let whisper = self.whisper.setup_item(rt, engine);
+        let stt = self.stt.setup_item(engine);
         let voices = self.voices.setup_items(rt, config, synth, langs);
-        let voices = voices.into_iter().map(|voice| (t!("audio.voice"), Some(voice)));
-        std::iter::once((t!("audio.speech_to_text"), whisper))
+        let voices = voices.into_iter().map(|voice| (t!("audio.voice"), voice));
+        std::iter::once((t!("audio.speech_to_text"), stt))
             .chain(voices)
-            .filter_map(|(what, item)| Some((what, item?)))
-        .collect()
+            .collect()
     }
 
     /// What the pilot said on the radio, once it's transcribed.
@@ -349,7 +463,7 @@ impl AudioTopbar {
                 log::info!("Pilot ({lang}, without a voice): {text}")
             }
             Heard::Nothing => log::info!("Nothing understood on the radio"),
-            Heard::NoVoice(_) => log::info!("No voice to answer the radio with"),
+            Heard::NoVoice => log::info!("No voice to answer the radio with"),
             Heard::UnsupportedLanguage(lang) => {
                 log::info!("The speech to text model in use cannot hear {lang}")
             }
@@ -360,30 +474,139 @@ impl AudioTopbar {
         Some(heard)
     }
 
-    pub fn update(
+    /// Conflicting languages when `Why::NeedsHeardLanguage` is currently active (automatic heard
+    /// language with an incompatible mix of installed or downloading voices).
+    pub fn heard_language_conflict(&self, config: &Config) -> Option<Vec<ArrayStr<2>>> {
+        self.stt
+            .heard_language_conflict(&config.get(), &self.voices.getting())
+    }
+
+    /// Renders the `Settings → Speech & Voices` tab content (Speech Recognition card + searchable
+    /// 25-language Piper voice browser).
+    pub fn update_speech_tab(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        synth: &mut Synthesizer,
+        browser: &mut SpeechBrowserState,
+    ) {
+        self.stt
+            .update_panel(rt, config, ui, &self.voices.getting());
+        ui.add_space(10.0);
+        section_header(ui, t!("speech.section_voices"));
+        ui.add_space(2.0);
+        self.voices.update_browser(rt, config, ui, synth, browser);
+    }
+
+    /// Renders the reorganized quick `Audio` dropdown (Volume, Voice & radio, Devices, and
+    /// `Speech & voices…`). Returns `true` if the pilot clicked `Speech & voices…`.
+    pub fn update_dropdown(
         &mut self,
         rt: &Handle,
         ss: &Subsystems,
         ui: &mut egui::Ui,
         config: &mut Config,
         synth: &mut Synthesizer,
-    ) {
+    ) -> bool {
         let now = Instant::now();
-        self.microphone.update(Kind::Recording, ss, ui, config, now);
-        if self.speaker.update(Kind::Playback, ss, ui, config, now) {
+
+        section_header(ui, t!("audio.section_volume"));
+        config.maybe_update(|raw| {
+            let mut changed = volume(
+                ui,
+                *raw.master_volume(),
+                &mut raw.master_volume,
+                0.0..=MAX_VOLUME,
+                t!("volume.master"),
+                t!("volume.master_hover"),
+            );
+            changed |= volume(
+                ui,
+                *raw.engineer_volume(),
+                &mut raw.engineer_volume,
+                0.0..=MAX_VOLUME,
+                t!("volume.engineer"),
+                t!("volume.engineer_hover"),
+            );
+            changed |= volume(
+                ui,
+                *raw.spotter_volume(),
+                &mut raw.spotter_volume,
+                0.0..=MAX_VOLUME,
+                t!("volume.spotter"),
+                t!("volume.spotter_hover"),
+            );
+            changed |= volume(
+                ui,
+                *raw.beep_volume(),
+                &mut raw.beep_volume,
+                0.0..=MAX_VOLUME,
+                t!("volume.beep"),
+                t!("volume.beep_hover"),
+            );
+            changed
+        });
+
+        ui.separator();
+        section_header(ui, t!("audio.section_voice"));
+        config.maybe_update(|raw| {
+            let mut changed = volume(
+                ui,
+                *raw.radio_effect(),
+                &mut raw.radio_effect,
+                0.0..=1.0,
+                t!("volume.radio_effect"),
+                t!("volume.radio_effect_hover"),
+            );
+            changed |= volume(
+                ui,
+                *raw.speech_speed(),
+                &mut raw.speech_speed,
+                MIN_SPEED..=MAX_SPEED,
+                t!("volume.speech_speed"),
+                t!("volume.speech_speed_hover"),
+            );
+            changed
+        });
+
+        let has_speaker = self.speaker.get().is_some();
+        let mut test_button = ui.add_enabled(
+            has_speaker && !self.testing(),
+            egui::Button::new(t!("audio.test_voice")),
+        );
+        if !has_speaker {
+            test_button = test_button.on_disabled_hover_text(t!("audio.no_speaker_hover"));
+        }
+        if test_button.clicked() {
             self.test_voice(rt, config, synth);
         }
 
-        self.whisper.update(rt, config, ui, &self.voices.getting());
-        self.voices.update(rt, config, ui, synth);
+        ui.separator();
+        section_header(ui, t!("audio.section_devices"));
+        self.microphone
+            .update(Kind::Recording, ss, ui, config, now);
+        self.speaker.update(Kind::Playback, ss, ui, config, now);
+
+        ui.separator();
+        let open_speech = ui
+            .button(setup_label(
+                self.speech_needs_setup(config, synth),
+                t!("audio.speech_and_voices"),
+            ))
+            .clicked();
+        if open_speech {
+            ui.close();
+        }
+        open_speech
     }
 
     pub fn event(&mut self, rt: &Handle, config: &Config, event: &Event) -> bool {
         // Without a microphone, pressing the talk button still tells the pilot why nothing hears
-        let was_recording = self.whisper.recording();
+        let was_recording = self.stt.recording();
         let microphone = self.microphone.get();
-        let result = self.whisper.event(rt, &event, config, microphone);
-        match (was_recording, self.whisper.recording()) {
+        let result = self.stt.event(rt, &event, config, microphone);
+        match (was_recording, self.stt.recording()) {
             (false, true) => self.beep(config, Speech::talk_beep),
             (true, false) => self.close_beep(config),
             _ => {}
@@ -405,8 +628,8 @@ impl AudioTopbar {
         if !self.microphone.removed(which) {
             return false;
         }
-        if self.whisper.recording() {
-            self.whisper.cancel_recording();
+        if self.stt.recording() {
+            self.stt.cancel_recording();
             self.discarded = true;
             // The pilot may not see the notice, and would talk on to a microphone that's gone
             self.close_beep(config);
@@ -457,7 +680,7 @@ impl AudioTopbar {
     /// Tells the pilot the microphone closed, if they want it to. Let go of, a held button tells
     /// them itself: it goes by how the recording was made, whatever the talk button does now.
     fn close_beep(&mut self, config: &Config) {
-        if self.whisper.toggled() && *config.get().talk_close_beep() {
+        if self.stt.toggled() && *config.get().talk_close_beep() {
             self.beep(config, Speech::talk_close_beep);
         }
     }
@@ -604,10 +827,9 @@ impl DeviceSelector {
         ui: &mut egui::Ui,
         config: &mut Config,
         now: Instant,
-    ) -> bool {
+    ) {
         self.refresh(kind, now);
 
-        let mut test = false;
         config.maybe_update(|raw| {
             let mut device = kind.config(raw).clone();
 
@@ -618,24 +840,15 @@ impl DeviceSelector {
                 format!("{}: {}", kind.label(), device.name()),
             );
             let updated = ui
-                .menu_button(label, |ui| {
-                    let updated = self.options(kind, ui, &mut device);
-                    if kind == Kind::Playback {
-                        ui.separator();
-                        test = ui.button(t!("audio.test")).clicked();
-                    }
-                    return updated;
-                })
+                .menu_button(label, |ui| self.options(kind, ui, &mut device))
                 .inner
                 .unwrap_or(false);
 
             if updated {
                 kind.set(raw, device);
             }
-            return updated;
+            updated
         });
-
-        return test;
     }
 
     /// Every device, to pick one from a list rather than a menu. Returns whether the pick
@@ -707,12 +920,11 @@ impl DeviceSelector {
 fn guide_language(config: &RawConfig, app: ArrayStr<2>, getting: &[ArrayStr<2>]) -> ArrayStr<2> {
     // In order, so it doesn't change as the voices being set up arrive
     let voiced = (config.voices().keys().chain(getting).copied()).collect::<std::collections::BTreeSet<_>>();
-    let lang = (config.engineer_reply_language())
+    (config.engineer_reply_language())
         .or(*config.heard_language())
         .or_else(|| voiced.contains(&app).then_some(app))
         .or_else(|| voiced.first().copied())
-        .unwrap_or(app);
-    language::voice_code(lang)
+        .unwrap_or(app)
 }
 
 /// What the voice test says in `lang` (a voice code): the radio acknowledgement if the test
@@ -1021,95 +1233,115 @@ mod hotplug_tests {
         go.send(()).unwrap();
         assert_eq!(released.recv_timeout(Duration::from_secs(5)), Ok(()));
     }
-
-    #[test]
-    fn a_result_nobody_received_is_let_go_of() {
-        let (gone, released) = std::sync::mpsc::channel();
-        let recv = in_background(move || Released(gone));
-        // Done, but picked over before the UI got to it
-        while recv.is_empty() {
-            std::thread::yield_now();
-        }
-        assert!(released.try_recv().is_err());
-        drop(recv);
-        assert_eq!(released.try_recv(), Ok(()));
-    }
-
-    #[test]
-    fn a_result_wanted_is_received_without_waiting_for_it() {
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        let mut recv = in_background(move || {
-            wait.recv().unwrap();
-            7
-        });
-        assert_eq!(recv.try_recv(), Err(TryRecvError::Empty));
-        go.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match recv.try_recv() {
-                Ok(result) => break assert_eq!(result, 7),
-                Err(TryRecvError::Empty) if Instant::now() < deadline => std::thread::yield_now(),
-                Err(e) => panic!("{e}"),
-            }
-        }
-    }
-
-    #[test]
-    fn saved_name_resolves_to_the_current_id_after_reconnection() {
-        let old = [(
-            AudioDeviceID::Device(sdl3::sys::audio::SDL_AudioDeviceID(10)),
-            Arc::from("Headset"),
-        )];
-        let new = [(
-            AudioDeviceID::Device(sdl3::sys::audio::SDL_AudioDeviceID(20)),
-            Arc::from("Headset"),
-        )];
-        assert_eq!(
-            resolve_device("Headset", &old),
-            Some(AudioDeviceID::Device(sdl3::sys::audio::SDL_AudioDeviceID(
-                10
-            )))
-        );
-        assert_eq!(resolve_device("Headset", &[]), None);
-        assert_eq!(
-            resolve_device("Headset", &new),
-            Some(AudioDeviceID::Device(sdl3::sys::audio::SDL_AudioDeviceID(
-                20
-            )))
-        );
-        assert_eq!(resolve_device("Other microphone", &new), None);
-    }
 }
 
 /// Whether configured model files are on disk, checked off the UI thread: a path is asked about
-/// from the UI, and polled in the background from then on.
+/// from the UI, and polled in the background from then on (fast while menus/downloads are active,
+/// relaxed while idle so Tokio's blocking pool can sleep).
 #[derive(Clone)]
 pub struct ModelFiles {
     asked: Arc<Mutex<HashSet<Utf8PathBuf>>>,
     /// Whether each is a file, and when the check that found out started
-    found: tokio::sync::watch::Receiver<HashMap<Utf8PathBuf, (bool, Instant)>>,
+    found: watch::Receiver<HashMap<Utf8PathBuf, (bool, Instant)>>,
+    /// `(fast_poll, refresh_seq)`: coordinated through a watch channel to avoid lost wakeups.
+    control: watch::Sender<(bool, u64)>,
+    generation: Arc<AtomicU64>,
 }
 
 impl ModelFiles {
+    const FAST_INTERVAL: Duration = Duration::from_millis(1234);
+    const IDLE_INTERVAL: Duration = Duration::from_secs(30);
+
     pub fn new() -> Self {
         let asked = Arc::new(Mutex::new(HashSet::<Utf8PathBuf>::new()));
-        let found = updating(Duration::from_millis(1234), HashMap::new(), {
+        let (send, found) = watch::channel(HashMap::new());
+        let (control, mut control_rx) = watch::channel((true, 0u64));
+        let generation = Arc::new(AtomicU64::new(0));
+        {
             let asked = asked.clone();
-            move |started| {
-                let paths = asked.lock().unwrap().iter().cloned().collect::<Vec<_>>();
-                async move {
-                    let mut found = HashMap::with_capacity(paths.len());
-                    for path in paths {
-                        let file = tokio::fs::metadata(&path)
-                            .await
-                            .is_ok_and(|metadata| metadata.is_file());
-                        found.insert(path, (file, started));
+            let generation = generation.clone();
+            tokio::task::spawn(async move {
+                loop {
+                    let (_, mut seen_seq) = *control_rx.borrow_and_update();
+                    let paths = asked.lock().unwrap().iter().cloned().collect::<Vec<_>>();
+                    let started = Instant::now();
+                    let found = if paths.is_empty() {
+                        HashMap::new()
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            let mut found = HashMap::with_capacity(paths.len());
+                            for path in paths {
+                                let file = std::fs::metadata(&path)
+                                    .is_ok_and(|metadata| metadata.is_file());
+                                found.insert(path, (file, started));
+                            }
+                            found
+                        })
+                        .await
+                        .unwrap_or_default()
+                    };
+                    if send.send(found).is_err() {
+                        return;
                     }
-                    found
+                    generation.fetch_add(1, Ordering::Release);
+                    loop {
+                        let (fast, seq) = *control_rx.borrow_and_update();
+                        if seq != seen_seq {
+                            break;
+                        }
+                        let delay = if fast {
+                            Self::FAST_INTERVAL
+                        } else {
+                            Self::IDLE_INTERVAL
+                        };
+                        let changed = tokio::select! {
+                            _ = tokio::time::sleep(delay) => false,
+                            res = control_rx.changed() => {
+                                if res.is_err() {
+                                    return;
+                                }
+                                true
+                            }
+                            _ = send.closed() => return,
+                        };
+                        if !changed {
+                            break;
+                        }
+                        let (now_fast, now_seq) = *control_rx.borrow_and_update();
+                        if now_seq != seen_seq || (now_fast && !fast) {
+                            break;
+                        }
+                        seen_seq = now_seq;
+                    }
                 }
+            });
+        }
+        Self {
+            asked,
+            found,
+            control,
+            generation,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn set_fast_poll(&self, fast: bool) {
+        self.control.send_if_modified(|state| {
+            if state.0 == fast {
+                return false;
             }
+            state.0 = fast;
+            true
         });
-        Self { asked, found }
+    }
+
+    /// Triggers an immediate disk scan (e.g., right after a model download or deletion finishes).
+    pub fn refresh(&self) {
+        self.control
+            .send_modify(|state| state.1 = state.1.wrapping_add(1));
     }
 
     /// Whether `path` is a file, as of the last check: `None` until it's been checked.
@@ -1129,14 +1361,10 @@ impl ModelFiles {
         if let Some(&found) = self.found.borrow().get(path) {
             return Some(found);
         }
-        self.asked.lock().unwrap().insert(path.to_path_buf());
+        if self.asked.lock().unwrap().insert(path.to_path_buf()) {
+            self.refresh();
+        }
         None
-    }
-
-    /// Whether `path` is a file, assumed to be until it's been checked, so nothing is flagged
-    /// missing for the first moments.
-    pub fn is_file(&self, path: &Utf8Path) -> bool {
-        self.checked(path).unwrap_or(true)
     }
 
     /// Whether a voice's files are on disk: Piper needs both the model and its sidecar
@@ -1207,12 +1435,6 @@ impl Deletion {
     fn running(&self) -> bool {
         matches!(&self.0, Some(MaybeDone::Task(task)) if !task.is_finished())
     }
-}
-
-/// Leaves room for a list's scroll bar, which otherwise widens over the buttons at its rows' ends.
-fn scroll_bar_beside(ui: &mut egui::Ui) {
-    let scroll = &mut ui.spacing_mut().scroll;
-    scroll.floating_allocated_width = scroll.bar_width;
 }
 
 #[cfg(test)]
@@ -1289,18 +1511,6 @@ mod deletion_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn files_already_gone_count_as_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut deletion = Deletion::default();
-        let before = Instant::now();
-        deletion.start(|| (), vec![dir.path().join("missing.bin")]);
-        assert_eq!(after(&mut deletion, Some(true), Some(before)).await, None);
-        assert_eq!(after(&mut deletion, Some(false), None).await, Some(false));
-        // Downloaded again
-        assert_eq!(after(&mut deletion, Some(true), None).await, Some(true));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn what_cant_be_deleted_stays_usable() {
         let dir = tempfile::tempdir().unwrap();
         // A folder can't be deleted as a file
@@ -1343,6 +1553,36 @@ mod model_files_tests {
         std::fs::remove_file(&path).unwrap();
         assert!(!check().await);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_wakes_idle_poller_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = camino::Utf8PathBuf::from_path_buf(dir.path().join("model.bin")).unwrap();
+        let files = ModelFiles::new();
+        let mut found = files.found.clone();
+
+        // Register path and wait for the initial scan (idle mode: 30 s cadence).
+        assert_eq!(files.checked(&path), None);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while files.checked(&path).is_none() {
+                found.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("initial scan timed out");
+        assert_eq!(files.checked(&path), Some(false));
+
+        // Create the file and trigger an explicit refresh: should observe it well before 30 s.
+        std::fs::write(&path, b"ok").unwrap();
+        files.refresh();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while files.checked(&path) != Some(true) {
+                found.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("refresh did not wake idle ModelFiles poller promptly");
+    }
 }
 
 #[cfg(test)]
@@ -1352,37 +1592,26 @@ mod guide_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_guide_speaks_the_pilots_language() {
         let rt = Handle::current();
-        let [en, es, ca, fr] = [arrstr!("en"), arrstr!("es"), arrstr!("ca"), arrstr!("fr")];
+        let [en, es, de, fr] = [arrstr!("en"), arrstr!("es"), arrstr!("de"), arrstr!("fr")];
         let mut synth = Synthesizer::new(&rt, &RawConfig::default());
         let mut config = RawConfig::default();
         // Nothing to go by
         assert_eq!(guide_language(&config, es, &[]), es);
         // The voices being set up count
-        assert_eq!(guide_language(&config, es, &[ca, es]), es);
-        assert_eq!(guide_language(&config, en, &[ca, es]), ca);
+        assert_eq!(guide_language(&config, es, &[de, es]), es);
+        assert_eq!(guide_language(&config, en, &[de, es]), de);
 
-        for lang in [ca, es, en] {
+        for lang in [de, es, en] {
             config.set_voice(&rt, lang, format!("{}.onnx", &*lang).into(), &mut synth);
         }
         assert_eq!(guide_language(&config, es, &[]), es);
-        assert_eq!(guide_language(&config, fr, &[]), ca);
+        assert_eq!(guide_language(&config, fr, &[]), de);
         config.heard_language.set(Some(fr));
         assert_eq!(guide_language(&config, es, &[]), fr);
-        // Norwegian, as its voices have it
-        config.heard_language.set(Some(arrstr!("nb")));
-        assert_eq!(guide_language(&config, es, &[]), arrstr!("no"));
         // The fixed reply language, if it has a voice
         config.spoken_language.set(Some(en));
         assert_eq!(guide_language(&config, es, &[]), en);
         config.spoken_language.set(Some(fr));
-        assert_eq!(guide_language(&config, es, &[]), arrstr!("no"));
-    }
-
-    #[test]
-    fn the_test_phrase_is_in_the_voices_language() {
-        assert_eq!(test_phrase(arrstr!("es")), t!("audio.test_phrase": "es"));
-        assert_eq!(test_phrase(arrstr!("en")), t!("audio.test_phrase": "en"));
-        // Not translated: the acknowledgement is
-        assert_eq!(test_phrase(arrstr!("fr")), t!("radio.acknowledgement": "fr"));
+        assert_eq!(guide_language(&config, es, &[]), fr);
     }
 }

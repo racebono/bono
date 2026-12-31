@@ -1,0 +1,112 @@
+{
+  "name": "Autodromo Internazionale del Mugello - Grand Prix",
+  "country": "Italy",
+  "length": 5191,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "San Donato",
+      "start": 0.122905,
+      "end": 0.164901,
+      "marker": 0.143903
+    },
+    {
+      "number": 2,
+      "name": "Luco",
+      "start": 0.17068,
+      "end": 0.194568,
+      "marker": 0.182624
+    },
+    {
+      "number": 3,
+      "name": "Poggio Secco",
+      "start": 0.200347,
+      "end": 0.227894,
+      "marker": 0.214121
+    },
+    {
+      "number": 4,
+      "start": 0.277403,
+      "end": 0.294548,
+      "marker": 0.285976
+    },
+    {
+      "number": 5,
+      "name": "Borgo San Lorenzo",
+      "start": 0.294741,
+      "end": 0.319399,
+      "marker": 0.30707
+    },
+    {
+      "number": 6,
+      "name": "Casanova",
+      "start": 0.365055,
+      "end": 0.388172,
+      "marker": 0.376613
+    },
+    {
+      "number": 7,
+      "name": "Savelli",
+      "start": 0.400694,
+      "end": 0.42381,
+      "marker": 0.412252
+    },
+    {
+      "number": 8,
+      "name": "Arrabbiata 1",
+      "start": 0.439414,
+      "end": 0.473897,
+      "marker": 0.456656
+    },
+    {
+      "number": 9,
+      "name": "Arrabbiata 2",
+      "start": 0.504334,
+      "end": 0.530726,
+      "marker": 0.51753
+    },
+    {
+      "number": 10,
+      "name": "Scarperia",
+      "start": 0.570988,
+      "end": 0.593913,
+      "marker": 0.58245
+    },
+    {
+      "number": 11,
+      "name": "Palagio",
+      "start": 0.599114,
+      "end": 0.622231,
+      "marker": 0.610672
+    },
+    {
+      "number": 12,
+      "name": "Correntaio",
+      "start": 0.674244,
+      "end": 0.719515,
+      "marker": 0.696879
+    },
+    {
+      "number": 13,
+      "name": "Biondetti 1",
+      "start": 0.731266,
+      "end": 0.746484,
+      "marker": 0.738875
+    },
+    {
+      "number": 14,
+      "name": "Biondetti 2",
+      "start": 0.747448,
+      "end": 0.774417,
+      "marker": 0.760932
+    },
+    {
+      "number": 15,
+      "name": "Bucine",
+      "start": 0.837989,
+      "end": 0.898863,
+      "marker": 0.868426
+    }
+  ]
+}

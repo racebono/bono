@@ -1,0 +1,138 @@
+{
+  "name": "Motorland Aragón - WTCR",
+  "length": 5345.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0441,
+      "marker": 0.0497,
+      "end": 0.0553,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.0722,
+      "marker": 0.0788,
+      "end": 0.1003,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.1238,
+      "marker": 0.1294,
+      "end": 0.1434,
+      "direction": 1,
+      "scale": 3,
+      "name": "Curva Carlos Checa"
+    },
+    {
+      "number": 4,
+      "start": 0.18,
+      "marker": 0.1885,
+      "end": 0.195,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.2072,
+      "marker": 0.2175,
+      "end": 0.225,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.2419,
+      "marker": 0.2466,
+      "end": 0.2728,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.2756,
+      "marker": 0.2925,
+      "end": 0.301,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.3525,
+      "marker": 0.3591,
+      "end": 0.3666,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.3685,
+      "marker": 0.376,
+      "end": 0.4444,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.5372,
+      "marker": 0.5419,
+      "end": 0.5475,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.5644,
+      "marker": 0.5775,
+      "end": 0.586,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 12,
+      "start": 0.6132,
+      "marker": 0.6179,
+      "end": 0.6235,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.6319,
+      "marker": 0.6375,
+      "end": 0.6422,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 14,
+      "start": 0.8635,
+      "marker": 0.8701,
+      "end": 0.8766,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 15,
+      "start": 0.8841,
+      "marker": 0.8898,
+      "end": 0.8935,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 16,
+      "start": 0.9198,
+      "marker": 0.9244,
+      "end": 0.9319,
+      "direction": 0,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.9503,
+  "pitexit": 0.0975
+}

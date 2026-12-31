@@ -1,0 +1,63 @@
+{
+  "name": "Tsukuba Circuit - 2000 Short",
+  "length": 1509.2,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0066,
+      "marker": 0.0462,
+      "end": 0.0891,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.1915,
+      "marker": 0.3202,
+      "end": 0.34,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.5051,
+      "marker": 0.5777,
+      "end": 0.6173,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.69,
+      "marker": 0.7032,
+      "end": 0.7197,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 5,
+      "start": 0.7461,
+      "marker": 0.7626,
+      "end": 0.7791,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.7956,
+      "marker": 0.8286,
+      "end": 0.8715,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.9408,
+      "marker": 0.9673,
+      "end": 0.9904,
+      "direction": 1,
+      "scale": 2
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "name": "Misano World Circuit Marco Simoncelli - Grand Prix - Historic Reverse",
+  "country": "Italy",
+  "length": 3179,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.062913,
+      "end": 0.089651,
+      "marker": 0.076282
+    },
+    {
+      "number": 2,
+      "start": 0.089965,
+      "end": 0.132117,
+      "marker": 0.111041
+    },
+    {
+      "number": 3,
+      "name": "Curva Quercia",
+      "start": 0.185593,
+      "end": 0.232778,
+      "marker": 0.209185
+    },
+    {
+      "number": 4,
+      "name": "Curva Tramonto",
+      "start": 0.327147,
+      "end": 0.398868,
+      "marker": 0.363007
+    },
+    {
+      "number": 5,
+      "name": "Curvone",
+      "start": 0.540736,
+      "end": 0.594212,
+      "marker": 0.567474
+    },
+    {
+      "number": 6,
+      "start": 0.679459,
+      "end": 0.720352,
+      "marker": 0.699906
+    },
+    {
+      "number": 7,
+      "name": "Curva del Carro",
+      "start": 0.735451,
+      "end": 0.778232,
+      "marker": 0.756842
+    },
+    {
+      "number": 8,
+      "start": 0.789556,
+      "end": 0.829506,
+      "marker": 0.809531
+    },
+    {
+      "number": 9,
+      "name": "Curva Misano",
+      "start": 0.881095,
+      "end": 0.927965,
+      "marker": 0.90453
+    }
+  ]
+}

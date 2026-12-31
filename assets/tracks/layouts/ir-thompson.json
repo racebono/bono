@@ -1,0 +1,32 @@
+{
+  "name": "Thompson Speedway Motorsports Park - Oval",
+  "country": "USA",
+  "length": 852,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099765,
+      "end": 0.248826,
+      "marker": 0.174296
+    },
+    {
+      "number": 2,
+      "start": 0.25,
+      "end": 0.399061,
+      "marker": 0.324531
+    },
+    {
+      "number": 3,
+      "start": 0.598592,
+      "end": 0.747653,
+      "marker": 0.673122
+    },
+    {
+      "number": 4,
+      "start": 0.748826,
+      "end": 0.897887,
+      "marker": 0.823357
+    }
+  ]
+}

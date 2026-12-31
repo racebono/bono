@@ -1,0 +1,92 @@
+{
+  "name": "Circuit Paul Ricard (3A)",
+  "country": "FR",
+  "length": 3793,
+  "source": "Bono track catalog (MIT); LMU-Telemetry-Lab (MIT); CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "La Bretelle",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.1208,
+      "marker": 0.1358,
+      "end": 0.1508
+    },
+    {
+      "number": 2,
+      "name": "Sainte-Baume",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.1564,
+      "marker": 0.1714,
+      "end": 0.1864
+    },
+    {
+      "number": 3,
+      "name": "Chicane Nord",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.2039,
+      "marker": 0.2545,
+      "end": 0.3052
+    },
+    {
+      "number": 4,
+      "name": "Signes",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.4691,
+      "marker": 0.4936,
+      "end": 0.5184
+    },
+    {
+      "number": 5,
+      "name": "Beausset",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.565,
+      "marker": 0.6117,
+      "end": 0.6583
+    },
+    {
+      "number": 6,
+      "name": "Bendor",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.693,
+      "marker": 0.7228,
+      "end": 0.7529
+    },
+    {
+      "number": 7,
+      "name": "Village",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.7596,
+      "marker": 0.7974,
+      "end": 0.8356
+    },
+    {
+      "number": 8,
+      "name": "Virage du Pont",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.8955,
+      "marker": 0.911,
+      "end": 0.9262
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9262,
+      "end": 0.1208
+    },
+    {
+      "name": "Mistral Straight (North)",
+      "start": 0.3052,
+      "end": 0.4691
+    }
+  ]
+}

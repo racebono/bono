@@ -1,0 +1,55 @@
+{
+  "name": "Sebring International Raceway - Modified",
+  "country": "USA",
+  "length": 3148,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.101652,
+      "end": 0.209657,
+      "marker": 0.155654
+    },
+    {
+      "number": 2,
+      "start": 0.237611,
+      "end": 0.265883,
+      "marker": 0.251747
+    },
+    {
+      "number": 3,
+      "name": "Bishop",
+      "start": 0.266201,
+      "end": 0.297649,
+      "marker": 0.281925
+    },
+    {
+      "number": 4,
+      "name": "Gendebien",
+      "start": 0.364041,
+      "end": 0.445997,
+      "marker": 0.405019
+    },
+    {
+      "number": 5,
+      "name": "Le Mans",
+      "start": 0.455527,
+      "end": 0.513024,
+      "marker": 0.484276
+    },
+    {
+      "number": 6,
+      "name": "Sunset",
+      "start": 0.812262,
+      "end": 0.935197,
+      "marker": 0.873729
+    }
+  ],
+  "straight": [
+    {
+      "name": "Ullman Straight",
+      "start": 0.543202,
+      "end": 0.559085
+    }
+  ]
+}

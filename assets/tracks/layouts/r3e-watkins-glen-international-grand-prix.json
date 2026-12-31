@@ -1,0 +1,76 @@
+{
+  "name": "Watkins Glen International - Grand Prix",
+  "length": 5396.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0489,
+      "end": 0.0786,
+      "marker": 0.0638,
+      "number": 1
+    },
+    {
+      "start": 0.1097,
+      "end": 0.1501,
+      "marker": 0.1299,
+      "number": 2
+    },
+    {
+      "start": 0.1614,
+      "end": 0.1987,
+      "marker": 0.18,
+      "number": 3
+    },
+    {
+      "start": 0.2039,
+      "end": 0.2491,
+      "marker": 0.2265,
+      "number": 4
+    },
+    {
+      "start": 0.3744,
+      "end": 0.462,
+      "marker": 0.4182,
+      "number": 5,
+      "name": "The Loop"
+    },
+    {
+      "start": 0.4952,
+      "end": 0.543,
+      "marker": 0.5191,
+      "number": 6
+    },
+    {
+      "start": 0.5838,
+      "end": 0.6338,
+      "marker": 0.6088,
+      "number": 7,
+      "name": "The Toe"
+    },
+    {
+      "start": 0.7209,
+      "end": 0.7598,
+      "marker": 0.7404,
+      "number": 8,
+      "name": "The Heel"
+    },
+    {
+      "start": 0.7898,
+      "end": 0.8236,
+      "marker": 0.8067,
+      "number": 9
+    },
+    {
+      "start": 0.8571,
+      "end": 0.8895,
+      "marker": 0.8733,
+      "number": 10
+    },
+    {
+      "start": 0.9129,
+      "end": 0.9544,
+      "marker": 0.9337,
+      "number": 11
+    }
+  ]
+}

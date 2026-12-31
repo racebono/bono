@@ -1,0 +1,32 @@
+{
+  "name": "Kevin Harvick's Kern Raceway - Asphalt Track",
+  "country": "USA",
+  "length": 849,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.089517,
+      "end": 0.250883,
+      "marker": 0.1702
+    },
+    {
+      "number": 2,
+      "start": 0.252061,
+      "end": 0.426384,
+      "marker": 0.339223
+    },
+    {
+      "number": 3,
+      "start": 0.612485,
+      "end": 0.762073,
+      "marker": 0.687279
+    },
+    {
+      "number": 4,
+      "start": 0.763251,
+      "end": 0.898704,
+      "marker": 0.830978
+    }
+  ]
+}

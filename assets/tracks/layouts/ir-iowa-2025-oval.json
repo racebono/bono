@@ -1,0 +1,32 @@
+{
+  "name": "Iowa Speedway - Oval",
+  "country": "USA",
+  "length": 1424,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.143961,
+      "end": 0.280899,
+      "marker": 0.21243
+    },
+    {
+      "number": 2,
+      "start": 0.281601,
+      "end": 0.406601,
+      "marker": 0.344101
+    },
+    {
+      "number": 3,
+      "start": 0.610253,
+      "end": 0.772472,
+      "marker": 0.691362
+    },
+    {
+      "number": 4,
+      "start": 0.773174,
+      "end": 0.908708,
+      "marker": 0.840941
+    }
+  ]
+}

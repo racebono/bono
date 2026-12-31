@@ -1,0 +1,61 @@
+{
+  "name": "Sepang International Circuit - South",
+  "length": 2609.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0822,
+      "marker": 0.0879,
+      "end": 0.0937,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.1644,
+      "marker": 0.1873,
+      "end": 0.2026,
+      "direction": 1,
+      "scale": 1,
+      "name": "KLIA Curve"
+    },
+    {
+      "number": 3,
+      "start": 0.367,
+      "marker": 0.3804,
+      "end": 0.3938,
+      "direction": 0,
+      "scale": 1,
+      "name": "Berjaya Tioman Corner"
+    },
+    {
+      "number": 4,
+      "start": 0.4129,
+      "marker": 0.5181,
+      "end": 0.5334,
+      "direction": 1,
+      "scale": 2,
+      "name": "Kenyir Lake Corner"
+    },
+    {
+      "number": 5,
+      "start": 0.627,
+      "marker": 0.6423,
+      "end": 0.6614,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.6863,
+      "marker": 0.7857,
+      "end": 0.801,
+      "direction": 1,
+      "scale": 2,
+      "name": "Sunway Lagoon Corner"
+    }
+  ],
+  "pitentry": 0.7973,
+  "pitexit": 0.0554
+}

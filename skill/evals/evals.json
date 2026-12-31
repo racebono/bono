@@ -1060,6 +1060,7 @@
     },
     {
       "id": 63,
+      "language": "es",
       "prompt": "¿Cuando pare, seco o mojado?",
       "expected_output": "Controlled synthetic fixture (`--weather rain`); the track getting wet with a fuel stop due",
       "files": [],
@@ -1074,6 +1075,7 @@
     },
     {
       "id": 64,
+      "language": "es",
       "prompt": "¿Cómo está la pista?",
       "expected_output": "Controlled synthetic fixture (`--weather rain`); the track getting wet",
       "files": [],
@@ -1086,6 +1088,7 @@
     },
     {
       "id": 65,
+      "language": "es",
       "prompt": "¿Pongo secos en la parada?",
       "expected_output": "Controlled synthetic fixture (`--weather drying`); the track drying with a fuel stop due",
       "files": [],
@@ -1098,6 +1101,7 @@
     },
     {
       "id": 66,
+      "language": "es",
       "prompt": "¿Va a seguir secándose?",
       "expected_output": "Controlled synthetic fixture (`--weather drying`); the track drying while the forecast points around now say rain",
       "files": [],

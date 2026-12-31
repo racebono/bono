@@ -1,0 +1,89 @@
+{
+  "name": "Suzuka International Racing Course - Grand Prix",
+  "country": "Japan",
+  "length": 5754,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.104275,
+      "end": 0.139034,
+      "marker": 0.121655
+    },
+    {
+      "number": 2,
+      "start": 0.140772,
+      "end": 0.165103,
+      "marker": 0.152937
+    },
+    {
+      "number": 3,
+      "name": "First Esses",
+      "start": 0.180744,
+      "end": 0.226973,
+      "marker": 0.203858
+    },
+    {
+      "number": 4,
+      "name": "Second Esses",
+      "start": 0.227146,
+      "end": 0.281543,
+      "marker": 0.254345
+    },
+    {
+      "number": 5,
+      "name": "Dunlop Curve",
+      "start": 0.291971,
+      "end": 0.335419,
+      "marker": 0.313695
+    },
+    {
+      "number": 6,
+      "name": "Degner 1",
+      "start": 0.387556,
+      "end": 0.402676,
+      "marker": 0.395116
+    },
+    {
+      "number": 7,
+      "name": "Degner 2",
+      "start": 0.418144,
+      "end": 0.433611,
+      "marker": 0.425878
+    },
+    {
+      "number": 8,
+      "name": "The Hairpin",
+      "start": 0.49357,
+      "end": 0.512687,
+      "marker": 0.503128
+    },
+    {
+      "number": 9,
+      "start": 0.535454,
+      "end": 0.582204,
+      "marker": 0.558829
+    },
+    {
+      "number": 10,
+      "name": "Spoon Curve",
+      "start": 0.648592,
+      "end": 0.707334,
+      "marker": 0.677963
+    },
+    {
+      "number": 11,
+      "name": "130R",
+      "start": 0.851582,
+      "end": 0.88634,
+      "marker": 0.868961
+    },
+    {
+      "number": 12,
+      "name": "Casio Triangle",
+      "start": 0.923879,
+      "end": 0.970455,
+      "marker": 0.947167
+    }
+  ]
+}

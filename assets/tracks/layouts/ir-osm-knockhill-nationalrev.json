@@ -1,0 +1,95 @@
+{
+  "name": "Knockhill Racing Circuit - National Reverse",
+  "length": 1787.1,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0974,
+      "marker": 0.1058,
+      "end": 0.1308,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.142,
+      "marker": 0.1726,
+      "end": 0.1809,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.334,
+      "marker": 0.3535,
+      "end": 0.373,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 4,
+      "start": 0.3897,
+      "marker": 0.4008,
+      "end": 0.4453,
+      "direction": 0,
+      "scale": 2,
+      "name": "Clark's"
+    },
+    {
+      "number": 5,
+      "start": 0.5567,
+      "marker": 0.5762,
+      "end": 0.5845,
+      "direction": 0,
+      "scale": 2,
+      "name": "Arnold Clark Chicane"
+    },
+    {
+      "number": 6,
+      "start": 0.5873,
+      "marker": 0.5929,
+      "end": 0.6096,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.6346,
+      "marker": 0.6485,
+      "end": 0.6625,
+      "direction": 0,
+      "scale": 2,
+      "name": "Butcher's"
+    },
+    {
+      "number": 8,
+      "start": 0.6986,
+      "marker": 0.7181,
+      "end": 0.732,
+      "direction": 0,
+      "scale": 1,
+      "name": "Scotsman"
+    },
+    {
+      "number": 9,
+      "start": 0.7682,
+      "marker": 0.7905,
+      "end": 0.8155,
+      "direction": 1,
+      "scale": 3,
+      "name": "Leslie's"
+    },
+    {
+      "number": 10,
+      "start": 0.8211,
+      "marker": 0.8378,
+      "end": 0.8545,
+      "direction": 0,
+      "scale": 2,
+      "name": "Duffus Dip"
+    }
+  ],
+  "pitentry": 0.8886,
+  "pitexit": 0.1058
+}

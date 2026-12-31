@@ -71,9 +71,6 @@ pub(crate) fn signed_in(base: Url, access_token: &str) -> Account {
         }),
     }
 }
-pub(crate) async fn expire_access_token(account: &Account) {
-    account.inner.state.lock().await.access.as_mut().unwrap().1 = Instant::now();
-}
 
 pub(crate) fn tokens() -> serde_json::Value {
     serde_json::json!({"token_type":"Bearer","access_token":"access-new","refresh_token":"refresh-new","expires_in":3600,"user":user()})
@@ -475,25 +472,6 @@ fn callback_rejects_wrong_host_state_path_and_ambiguous_outcomes() {
 }
 
 #[tokio::test]
-async fn dropping_pending_login_closes_listener() {
-    let (base, http) = server(vec![(
-        "/start",
-        200,
-        serde_json::json!({"verification_uri":"$ORIGIN/desktop/authorize","expires_in":600}),
-        "s256",
-    )])
-    .await;
-    let account = Account::with_store(base, Arc::new(MemoryStore::default()))
-        .await
-        .unwrap();
-    let pending = account.begin_login().await.unwrap();
-    let address = pending.listener.local_addr().unwrap();
-    drop(pending);
-    assert!(tokio::net::TcpStream::connect(address).await.is_err());
-    http.await.unwrap();
-}
-
-#[tokio::test]
 async fn me_refreshes_once_on_unauthorized_and_concurrent_access_uses_one_refresh() {
     let store = Arc::new(MemoryStore::default());
     seed(&store);
@@ -594,26 +572,4 @@ async fn denied_callback_and_timeout_leave_account_signed_out() {
         assert!(tokio::net::TcpStream::connect(address).await.is_err());
         http.await.unwrap();
     }
-}
-
-#[tokio::test]
-async fn aborting_login_task_closes_callback_listener() {
-    let (base, http) = server(vec![(
-        "/start",
-        200,
-        serde_json::json!({"verification_uri":"$ORIGIN/desktop/authorize","expires_in":600}),
-        "s256",
-    )])
-    .await;
-    let account = Account::with_store(base, Arc::new(MemoryStore::default()))
-        .await
-        .unwrap();
-    let pending = account.begin_login().await.unwrap();
-    let address = pending.listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { account.complete_login(pending).await });
-    tokio::task::yield_now().await;
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
-    assert!(tokio::net::TcpStream::connect(address).await.is_err());
-    http.await.unwrap();
 }

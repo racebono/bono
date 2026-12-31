@@ -1,0 +1,129 @@
+{
+  "name": "Shell V-Power Motorsport Park at The Bend - West Plus Circuit",
+  "length": 3587.6,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1558,
+      "marker": 0.164,
+      "end": 0.1749,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1845,
+      "marker": 0.2009,
+      "end": 0.2091,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.2132,
+      "marker": 0.2323,
+      "end": 0.2569,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.2801,
+      "marker": 0.3157,
+      "end": 0.3225,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.3252,
+      "marker": 0.3334,
+      "end": 0.3485,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.3676,
+      "marker": 0.3758,
+      "end": 0.384,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.3854,
+      "marker": 0.3908,
+      "end": 0.4059,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.4086,
+      "marker": 0.4236,
+      "end": 0.4428,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 9,
+      "start": 0.5329,
+      "marker": 0.5398,
+      "end": 0.5466,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.563,
+      "marker": 0.5808,
+      "end": 0.5849,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.6013,
+      "marker": 0.6108,
+      "end": 0.6272,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.6382,
+      "marker": 0.6641,
+      "end": 0.6723,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 13,
+      "start": 0.6764,
+      "marker": 0.7051,
+      "end": 0.7133,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 14,
+      "start": 0.7898,
+      "marker": 0.7994,
+      "end": 0.809,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 15,
+      "start": 0.865,
+      "marker": 0.8732,
+      "end": 0.8882,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.9016,
+  "pitexit": 0.0984
+}

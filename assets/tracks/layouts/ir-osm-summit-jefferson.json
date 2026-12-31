@@ -1,0 +1,65 @@
+{
+  "name": "Summit Point Raceway - Jefferson Circuit",
+  "length": 1711.1,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0602,
+      "marker": 0.0918,
+      "end": 0.1693,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.2037,
+      "marker": 0.2123,
+      "end": 0.2209,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.4045,
+      "marker": 0.4418,
+      "end": 0.4619,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.5652,
+      "marker": 0.6799,
+      "end": 0.7,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.7029,
+      "marker": 0.7316,
+      "end": 0.7459,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.7488,
+      "marker": 0.7631,
+      "end": 0.7832,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.789,
+      "marker": 0.8119,
+      "end": 0.8464,
+      "direction": 0,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.9456,
+  "pitexit": 0.0544
+}

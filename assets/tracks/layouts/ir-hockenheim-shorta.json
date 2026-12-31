@@ -1,0 +1,77 @@
+{
+  "name": "Hockenheimring Baden-Württemberg - Short A",
+  "country": "Germany",
+  "length": 2583,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.083624,
+      "end": 0.148277,
+      "marker": 0.11595
+    },
+    {
+      "number": 2,
+      "start": 0.216415,
+      "end": 0.280681,
+      "marker": 0.248548
+    },
+    {
+      "number": 3,
+      "start": 0.288424,
+      "end": 0.326365,
+      "marker": 0.307395
+    },
+    {
+      "number": 4,
+      "start": 0.402245,
+      "end": 0.447542,
+      "marker": 0.424894
+    },
+    {
+      "number": 5,
+      "start": 0.481611,
+      "end": 0.527294,
+      "marker": 0.504452
+    },
+    {
+      "number": 6,
+      "name": "Mobil 1",
+      "start": 0.565234,
+      "end": 0.640728,
+      "marker": 0.602981
+    },
+    {
+      "number": 7,
+      "name": "Sachs",
+      "start": 0.670925,
+      "end": 0.731707,
+      "marker": 0.701316
+    },
+    {
+      "number": 8,
+      "start": 0.750678,
+      "end": 0.777003,
+      "marker": 0.76384
+    },
+    {
+      "number": 9,
+      "start": 0.799845,
+      "end": 0.81417,
+      "marker": 0.807007
+    },
+    {
+      "number": 10,
+      "start": 0.846303,
+      "end": 0.851723,
+      "marker": 0.849013
+    },
+    {
+      "number": 11,
+      "name": "Südkurve",
+      "start": 0.85211,
+      "end": 0.947735,
+      "marker": 0.899923
+    }
+  ]
+}

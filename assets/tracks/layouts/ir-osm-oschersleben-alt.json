@@ -1,0 +1,126 @@
+{
+  "name": "Motorsport Arena Oschersleben - Alternate",
+  "length": 3625.8,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0955,
+      "marker": 0.1023,
+      "end": 0.1105,
+      "direction": 0,
+      "scale": 2,
+      "name": "Variante"
+    },
+    {
+      "number": 2,
+      "start": 0.1133,
+      "marker": 0.131,
+      "end": 0.176,
+      "direction": 1,
+      "scale": 2,
+      "name": "Hotelkurve"
+    },
+    {
+      "number": 3,
+      "start": 0.2429,
+      "marker": 0.2525,
+      "end": 0.2866,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.3685,
+      "marker": 0.3766,
+      "end": 0.3862,
+      "direction": 0,
+      "scale": 3,
+      "name": "Triple"
+    },
+    {
+      "number": 5,
+      "start": 0.3985,
+      "marker": 0.4053,
+      "end": 0.4135,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.4271,
+      "marker": 0.434,
+      "end": 0.438,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.4408,
+      "marker": 0.4544,
+      "end": 0.4967,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.5295,
+      "marker": 0.5363,
+      "end": 0.5404,
+      "direction": 1,
+      "scale": 2,
+      "name": "Schikane"
+    },
+    {
+      "number": 9,
+      "start": 0.5431,
+      "marker": 0.5472,
+      "end": 0.5527,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.5554,
+      "marker": 0.5609,
+      "end": 0.5936,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.7328,
+      "marker": 0.7396,
+      "end": 0.7505,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.7615,
+      "marker": 0.7697,
+      "end": 0.7792,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 13,
+      "start": 0.8311,
+      "marker": 0.842,
+      "end": 0.8502,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.8856,
+      "marker": 0.9048,
+      "end": 0.9143,
+      "direction": 1,
+      "scale": 2,
+      "name": "Zeppelin-Kurve"
+    }
+  ],
+  "pitentry": 0.8677,
+  "pitexit": 0.1323
+}

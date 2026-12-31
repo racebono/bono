@@ -1,0 +1,71 @@
+{
+  "name": "Oran Park Raceway - Moto",
+  "country": "Australia",
+  "length": 2610,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "The Sweeper",
+      "start": 0.157088,
+      "end": 0.183908,
+      "marker": 0.170498
+    },
+    {
+      "number": 2,
+      "name": "Coca Cola Kurve",
+      "start": 0.210728,
+      "end": 0.256705,
+      "marker": 0.233716
+    },
+    {
+      "number": 3,
+      "name": "Shell Corner",
+      "start": 0.333333,
+      "end": 0.374713,
+      "marker": 0.354023
+    },
+    {
+      "number": 4,
+      "name": "Champion Curve",
+      "start": 0.416858,
+      "end": 0.471264,
+      "marker": 0.444061
+    },
+    {
+      "number": 5,
+      "name": "Yokohama Bridge",
+      "start": 0.489655,
+      "end": 0.550575,
+      "marker": 0.520115
+    },
+    {
+      "number": 6,
+      "name": "Foster's Dip",
+      "start": 0.588889,
+      "end": 0.649808,
+      "marker": 0.619349
+    },
+    {
+      "number": 7,
+      "name": "Momo",
+      "start": 0.672797,
+      "end": 0.726437,
+      "marker": 0.699617
+    },
+    {
+      "number": 8,
+      "name": "O'Brien Aluminium Dogleg",
+      "start": 0.756705,
+      "end": 0.821839,
+      "marker": 0.789272
+    },
+    {
+      "number": 9,
+      "name": "Recaro",
+      "start": 0.860153,
+      "end": 0.921456,
+      "marker": 0.890805
+    }
+  ]
+}

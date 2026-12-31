@@ -1,0 +1,106 @@
+{
+  "name": "Motorland Aragón - Fast Circuit",
+  "length": 2400.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0989,
+      "marker": 0.1115,
+      "end": 0.1242,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.162,
+      "marker": 0.1768,
+      "end": 0.2252,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.2483,
+      "marker": 0.2631,
+      "end": 0.2778,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.303,
+      "marker": 0.3157,
+      "end": 0.3367,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.3683,
+      "marker": 0.3872,
+      "end": 0.4019,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.4104,
+      "marker": 0.4335,
+      "end": 0.4419,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.4945,
+      "marker": 0.503,
+      "end": 0.5114,
+      "direction": 0,
+      "scale": 1,
+      "name": "Variante FIA"
+    },
+    {
+      "number": 8,
+      "start": 0.5156,
+      "marker": 0.524,
+      "end": 0.5345,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.5724,
+      "marker": 0.5829,
+      "end": 0.5913,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.6271,
+      "marker": 0.6334,
+      "end": 0.6419,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.7092,
+      "marker": 0.8018,
+      "end": 0.8081,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 12,
+      "start": 0.8186,
+      "marker": 0.8291,
+      "end": 0.846,
+      "direction": 0,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.8905,
+  "pitexit": 0.2189
+}
