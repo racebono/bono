@@ -1093,6 +1093,7 @@ impl FuelSaveTracker {
             })
             .or(self.active_goal);
         let mut paired_banked_now = false;
+        let mut paired_nearly_banked = false;
         let mut live_save_still_cuts_stop = false;
         if let Some(goal) = active_goal
             && matches!(
@@ -1207,6 +1208,9 @@ impl FuelSaveTracker {
                     paired_banked_now = gap <= PAIRED_STOPS_GAP_MAX
                         && push_drop >= required_drop
                         && plain.expected.p_dry <= MAX_P_DRY_GATE;
+                    paired_nearly_banked = gap < ACCEPT_SAVE_MIN_STOPS_CUT
+                        && push_drop >= required_drop
+                        && plain.expected.p_dry <= MAX_P_DRY_GATE;
                     if self.paired_failed_snapshots >= 2 {
                         self.state = FuelSaveState::Idle;
                         self.active_save_pct = None;
@@ -1282,7 +1286,11 @@ impl FuelSaveTracker {
                 && tick
                     .push_margin_laps_to_target
                     .is_some_and(|m| m.is_finite() && m >= 0.0);
-            if in_dual_gate_band || self.banked_snapshots > 0 || self.paired_banked_snapshots > 0 {
+            if in_dual_gate_band
+                || paired_nearly_banked
+                || self.banked_snapshots > 0
+                || self.paired_banked_snapshots > 0
+            {
                 self.abort_snapshots = 0;
                 self.last_abort_snap_at_s = None;
             } else {
@@ -6114,6 +6122,62 @@ mod tests {
             ev_d2.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
             "infeasible p_dry=0.25 plans[1] save must not corrupt baseline or turn bank into Aborted: {ev_d2:?}"
         );
+
+        // 3. Paired gap closing smoothly through the 0.05..0.25 band (`StayOut` leads `[StayOut, save]`
+        //    falling 2.0 -> 1.20 -> 1.12 -> 1.02 -> 1.02): must hold ActiveAuto through 1.20/1.12
+        //    and emit ONLY TargetBanked (never Aborted just before banking)!
+        let mut t_band = FuelSaveTracker::new();
+        let mut stay_init = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+        stay_init.expected.stops_mean = 2.0;
+        let mut save_1 = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 5.0),
+            },
+            0.0,
+            1.0,
+            2,
+            None,
+        );
+        save_1.expected.stops_mean = 1.0;
+        let snap_for = |at_s: f64, lap: u32, stay_stops: f64| {
+            let mut st = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+            st.expected.stops_mean = stay_stops;
+            StrategySnapshot {
+                at_s,
+                root_lap: lap,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 2,
+                plans: vec![st, save_1.clone()],
+                advisory_save: None,
+                rivals: Vec::new(),
+            }
+        };
+        let sb0 = snap_for(100.0, 5, 2.0);
+        let _ = t_band.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&sb0), &accepted, &profile));
+        assert_eq!(t_band.state(), FuelSaveState::ActiveAuto);
+
+        let mut saw_banked = false;
+        for (lap, at_s, stay_s) in [
+            (15_u32, 200.0, 1.20),
+            (16, 300.0, 1.12),
+            (17, 400.0, 1.02),
+            (18, 500.0, 1.02),
+        ] {
+            let s = snap_for(at_s, lap, stay_s);
+            let ev = t_band.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &accepted, &profile));
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })),
+                "nearly-banked gap {stay_s} must hold until TargetBanked, not Aborted (L{lap}): {ev:?}"
+            );
+            if ev.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })) {
+                saw_banked = true;
+            }
+        }
+        assert!(saw_banked, "closing through 1.20 -> 1.12 -> 1.02 -> 1.02 must emit TargetBanked");
     }
 
     #[test]
