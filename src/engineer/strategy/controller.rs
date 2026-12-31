@@ -1115,14 +1115,18 @@ impl StrategyController {
         }
 
         // 4b. Deterministic lap-0 staged-stop fallback:
-        // First, if the latest valid settled stay-out snapshot (even from lap N-1) eliminated the
-        // projected stop or moved it past this lap (e.g., 1–2 lap drift below
-        // `follows_min_lap_shift`), clear or re-stage silently instead of boxing early.
+        // First, if the latest valid stay-out snapshot (`>= flip_min_races`, even from lap N-1)
+        // eliminated the projected stop or moved it past this lap (e.g., 1–2 lap drift below
+        // `follows_min_lap_shift`), clear or advance `staged_stop_lap` silently instead of boxing
+        // early — leaving `staged_setup` intact so unconfirmed single-root compound blips cannot
+        // diverge from `flip_tracker.committed_follows` or the live pit menu (`FollowsShift` owns
+        // confirmed compound/tyre updates).
         // Otherwise, hold until pit entry is approaching so a normal lap-N root has time to settle
         // before falling back to "box this lap".
         if self.staged_stop_lap == Some(tick.race.lap)
             && self.urgent_box_lap != Some((tick.race.lap, tick.race.pit_stops))
             && let Some(snap) = fresh_strategy
+            && snap.races_simulated >= self.thresholds.flip_min_races
             && let Some(top) = snap.plans.first()
             && top.r#move.stays_out()
         {
@@ -1131,9 +1135,8 @@ impl StrategyController {
             {
                 if follows.lap_median > tick.race.lap {
                     self.staged_stop_lap = Some(follows.lap_median);
-                    self.staged_setup = Some(approaching_setup(follows));
                 }
-            } else if snap.races_simulated >= self.thresholds.flip_min_races {
+            } else {
                 self.staged_stop_lap = None;
                 self.staged_setup = None;
             }
@@ -7048,7 +7051,8 @@ mod tests {
         assert!(!ctrl.tick(&t30).is_empty());
         ctrl.on_box_call_flipped_back(30, 0, true);
 
-        // Unsettled lap-30 StayOut (`held_for = 1`, `races = 64`) re-stages stop from lap 30 ->
+        // Unsettled lap-30 StayOut (`held_for = 1`, 1 snapshot at `races = 256` — below
+        // `SETTLE_RACES` and `flip_min_snapshots = 2`) advances `staged_stop_lap` from lap 30 ->
         // lap 31 in section 4b without emitting CancelStop (so `reissue_box = Some((30, 0))` stays).
         let mut drift_stay = stay_plan(Some(StopForecast {
             lap_median: 31,
@@ -7068,7 +7072,7 @@ mod tests {
             root_pit_stops: 0,
             root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
-            races_simulated: 64,
+            races_simulated: 256,
             moves_evaluated: 4,
             plans: vec![drift_stay],
             advisory_save: None,
@@ -7322,6 +7326,183 @@ mod tests {
                 } if setup.for_this_lap && c.eq_ignore_ascii_case("Wet")
             )),
             "same-lap compound switch Medium -> Wet must not be swallowed by unsettled StayOut overwriting staged_setup: {ev_wet:?}"
+        );
+    }
+
+    #[test]
+    fn unsettled_stay_out_does_not_restage_or_poison_staged_setup_for_next_lap_fallback() {
+        let stage_lap30_medium = |ctrl: &mut StrategyController| {
+            let mut t27 = base_tick(27);
+            t27.race.session_time_s = 2500.0;
+            t27.strategy = Some(StrategySnapshot {
+                at_s: 2500.0,
+                root_lap: 27,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 512,
+                moves_evaluated: 4,
+                plans: vec![stay_plan(Some(StopForecast {
+                    lap_median: 30,
+                    lap_p10: 29,
+                    lap_p90: 31,
+                    share: 0.95,
+                    compound: medium(),
+                    compound_share: 0.95,
+                    tyre_action: StopTyreAction::FullSet,
+                }))],
+                advisory_save: None,
+                rivals: Vec::new(),
+            });
+            assert!(!ctrl.tick(&t27).is_empty());
+        };
+
+        let has_speech_or_box = |ev: &[ControllerEvent]| {
+            ev.iter().any(|e| {
+                matches!(
+                    e,
+                    ControllerEvent::PrepareAndSpeak {
+                        speech: Some(_),
+                        ..
+                    } | ControllerEvent::Speak(_)
+                        | ControllerEvent::CancelStop { .. }
+                ) || matches!(
+                    e,
+                    ControllerEvent::PrepareAndSpeak { setup, .. } if setup.for_this_lap
+                )
+            })
+        };
+
+        // Part 1: an early 64-race (< flip_min_races) StayOut snapshot must not advance
+        // `staged_stop_lap` past lap 30.
+        let mut ctrl1 = StrategyController::new(ProactiveThresholds::default());
+        stage_lap30_medium(&mut ctrl1);
+        let mut early_drift = stay_plan(Some(StopForecast {
+            lap_median: 31,
+            lap_p10: 31,
+            lap_p90: 32,
+            share: 0.90,
+            compound: wet(),
+            compound_share: 0.90,
+            tyre_action: StopTyreAction::FullSet,
+        }));
+        early_drift.held_for = 1;
+        let mut t30_early = base_tick(30);
+        t30_early.race.session_time_s = 2800.0;
+        t30_early.strategy = Some(StrategySnapshot {
+            at_s: 2800.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 64,
+            moves_evaluated: 4,
+            plans: vec![early_drift],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        assert!(!has_speech_or_box(&ctrl1.tick(&t30_early)));
+
+        let mut t30_fb = base_tick(30);
+        t30_fb.race.session_time_s = 2850.0;
+        t30_fb.time_to_pit_entry_s = Some(25.0);
+        t30_fb.strategy = None;
+        let ev30 = ctrl1.tick(&t30_fb);
+        assert!(
+            ev30.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    setup,
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::BoxNow {
+                            compound: Some(c),
+                            ..
+                        },
+                        ..
+                    }),
+                    ..
+                } if setup.for_this_lap && c.eq_ignore_ascii_case("Medium")
+            )),
+            "64-race StayOut must not silently shift staged_stop_lap away from lap 30: {ev30:?}"
+        );
+
+        // Part 2: a single-root settled StayOut (`>= flip_min_races`, < follows_min_restarts) with
+        // an unconfirmed compound blip (Wet) advancing the stop from lap 30 -> lap 31 must NOT
+        // overwrite `staged_setup`; when the search settles back to L31 Medium, lap 31's lap-0
+        // fallback must still box for Medium.
+        let mut ctrl2 = StrategyController::new(ProactiveThresholds::default());
+        stage_lap30_medium(&mut ctrl2);
+        let mut t30_wet_blip = base_tick(30);
+        t30_wet_blip.race.session_time_s = 2800.0;
+        t30_wet_blip.strategy = Some(StrategySnapshot {
+            at_s: 2800.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 31,
+                lap_p10: 31,
+                lap_p90: 32,
+                share: 0.90,
+                compound: wet(),
+                compound_share: 0.90,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        assert!(!has_speech_or_box(&ctrl2.tick(&t30_wet_blip)));
+
+        let settled_l31_med = StrategySnapshot {
+            at_s: 2810.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 31,
+                lap_p10: 31,
+                lap_p90: 32,
+                share: 0.95,
+                compound: medium(),
+                compound_share: 0.95,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let mut t30_med = base_tick(30);
+        t30_med.race.session_time_s = 2810.0;
+        t30_med.strategy = Some(settled_l31_med.clone());
+        assert!(!has_speech_or_box(&ctrl2.tick(&t30_med)));
+
+        // Lap 31 near pit entry with retained lap-30 snapshot: lap-0 fallback MUST box Medium.
+        let mut t31_fb = base_tick(31);
+        t31_fb.race.session_time_s = 2900.0;
+        t31_fb.time_to_pit_entry_s = Some(25.0);
+        t31_fb.strategy = Some(settled_l31_med);
+        let ev31 = ctrl2.tick(&t31_fb);
+        assert!(
+            ev31.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    setup,
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::BoxNow {
+                            compound: Some(c),
+                            ..
+                        },
+                        ..
+                    }),
+                    ..
+                } if setup.for_this_lap && c.eq_ignore_ascii_case("Medium")
+            )),
+            "unconfirmed single-root Wet blip in Section 4b must not poison staged_setup for lap 31 fallback: {ev31:?}"
         );
     }
 }
