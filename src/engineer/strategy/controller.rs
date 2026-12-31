@@ -1121,6 +1121,7 @@ impl StrategyController {
         // Otherwise, hold until pit entry is approaching so a normal lap-N root has time to settle
         // before falling back to "box this lap".
         if self.staged_stop_lap == Some(tick.race.lap)
+            && self.urgent_box_lap != Some((tick.race.lap, tick.race.pit_stops))
             && let Some(snap) = fresh_strategy
             && let Some(top) = snap.plans.first()
             && top.r#move.stays_out()
@@ -7189,6 +7190,138 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ControllerEvent::CancelStop { .. })),
             "settled StayOut after unsettled near-follows StayOut must emit CancelStop: {ev_settled:?}"
+        );
+    }
+
+    #[test]
+    fn unsettled_stay_out_does_not_clobber_armed_box_staged_setup_before_compound_switch() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // Lap 27 stages lap 30 Medium.
+        let mut t27 = base_tick(27);
+        t27.race.session_time_s = 2500.0;
+        t27.strategy = Some(StrategySnapshot {
+            at_s: 2500.0,
+            root_lap: 27,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 30,
+                lap_p10: 29,
+                lap_p90: 31,
+                share: 0.95,
+                compound: medium(),
+                compound_share: 0.95,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        assert!(!ctrl.tick(&t27).is_empty());
+
+        // Lap 30 BoxNow(Medium) fires (`urgent_box_lap = Some((30, 0))`, `staged_setup = Medium`).
+        let mut box_med = box_plan(1, medium(), false);
+        box_med.lead_over_next = Some(LeadDelta {
+            pos_mean: 1.5,
+            pos_se: 0.1,
+            time_s_mean: 10.0,
+            time_s_se: 0.5,
+        });
+        box_med.lead_over_distinct_call = box_med.lead_over_next;
+        box_med.lead_over_stay_out = box_med.lead_over_next;
+        box_med.stay_out_over_dry_cap = false;
+        box_med.held_for = 3;
+        let mut t30 = base_tick(30);
+        t30.race.session_time_s = 2800.0;
+        t30.strategy = Some(StrategySnapshot {
+            at_s: 2800.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![box_med],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        assert!(!ctrl.tick(&t30).is_empty());
+
+        // Rain arrives: unsettled 64-race StayOut with `follows = L31 Wet` ticks on lap 30.
+        // Section 4b must NOT overwrite `staged_setup` to Wet while lap 30 BoxNow(Medium) is armed!
+        let mut unsettled_stay_wet = stay_plan(Some(StopForecast {
+            lap_median: 31,
+            lap_p10: 31,
+            lap_p90: 32,
+            share: 0.90,
+            compound: wet(),
+            compound_share: 0.90,
+            tyre_action: StopTyreAction::FullSet,
+        }));
+        unsettled_stay_wet.held_for = 1;
+        let mut t30_mid = base_tick(30);
+        t30_mid.race.session_time_s = 2810.0;
+        t30_mid.strategy = Some(StrategySnapshot {
+            at_s: 2810.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 64,
+            moves_evaluated: 4,
+            plans: vec![unsettled_stay_wet],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        assert!(ctrl.tick(&t30_mid).is_empty());
+
+        // Still on lap 30, search settles on BoxNow(Wet) -> MUST emit compound switch!
+        let mut box_wet = box_plan(1, wet(), true);
+        box_wet.lead_over_next = Some(LeadDelta {
+            pos_mean: 2.0,
+            pos_se: 0.1,
+            time_s_mean: 15.0,
+            time_s_se: 0.5,
+        });
+        box_wet.lead_over_distinct_call = box_wet.lead_over_next;
+        box_wet.lead_over_stay_out = box_wet.lead_over_next;
+        box_wet.lead_over_other_kind = box_wet.lead_over_next;
+        box_wet.stay_out_over_dry_cap = false;
+        box_wet.held_for = 3;
+        let mut t30_wet = base_tick(30);
+        t30_wet.race.session_time_s = 2815.0;
+        t30_wet.strategy = Some(StrategySnapshot {
+            at_s: 2815.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![box_wet],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev_wet = ctrl.tick(&t30_wet);
+        assert!(
+            ev_wet.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    setup,
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::BoxNow {
+                            compound: Some(c),
+                            ..
+                        },
+                        ..
+                    }),
+                    ..
+                } if setup.for_this_lap && c.eq_ignore_ascii_case("Wet")
+            )),
+            "same-lap compound switch Medium -> Wet must not be swallowed by unsettled StayOut overwriting staged_setup: {ev_wet:?}"
         );
     }
 }
