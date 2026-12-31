@@ -1411,7 +1411,7 @@ const ETA_OBS_SD_MIN: f64 = 0.25;
 ///   `fuel_saving_active == false`) is excluded.
 /// - Unheeded Bono saving (`fuel_saving_active == true`, `observed_coast_save_pct < 1.0%` and
 ///   `!observed_short_shift`) is NOT excluded so it counts as a push lap.
-fn is_saving_lap(row: &LapRow) -> bool {
+pub(crate) fn is_saving_lap(row: &LapRow) -> bool {
     if !row.is_player {
         return false;
     }

@@ -18,7 +18,7 @@ use super::{
     Compound, CornerTyre, Move, TyreInventory, WakeEvent,
     calibration::{
         CarAhead, CarNow, DRAWS, Estimate, FitContext, FittedCalibration, LapConditions, LapDigest,
-        LapPool, LapRow, PitStopRecord, SessionId, hats,
+        LapPool, LapRow, PitStopRecord, SessionId, hats, is_saving_lap,
     },
     math::{KeyedRng, RngPurpose},
     priors::{KNOT_COUNT, KNOTS, ShippedPriors, StopModelParams},
@@ -294,9 +294,23 @@ impl Race {
         Some(start - used).filter(|l| l.is_finite() && *l >= 0.0)
     }
 
-    /// A car's median use per lap over its clean laps up to `upto` (all of them when `None`)
+    /// A car's median push use per lap over its clean non-saving laps up to `upto` (all of them
+    /// when `None`), falling back to all clean laps when no non-saving laps exist
     fn burn(&self, v: i64, upto: Option<i64>) -> Option<f64> {
         let laps = self.laps.get(&v)?;
+        let mut push: Vec<f64> = laps
+            .values()
+            .filter(|row| {
+                upto.is_none_or(|u| row.lap <= u)
+                    && clean_use(row)
+                    && !is_saving_lap(row)
+                    && row.lap > 1
+            })
+            .filter_map(|row| self.used(v, row.lap))
+            .collect();
+        if let Some(med) = median(&mut push) {
+            return Some(med);
+        }
         let mut used: Vec<f64> = laps
             .values()
             .filter(|row| upto.is_none_or(|u| row.lap <= u) && clean_use(row) && row.lap > 1)
@@ -2686,7 +2700,8 @@ fn root_at_with_options(
         }
     }
     let uses_energy = race.uses_energy();
-    let our_burn = (race.burn(us, Some(lap)).or(race.class_burn())).ok_or("no burn")?;
+    let fallback_burn = (race.burn(us, Some(lap)).or(race.class_burn())).ok_or("no burn")?;
+    let wetness = weather.state.wetness(&weather.model.water);
     let median_lap = |v: i64| -> f64 {
         let mut times: Vec<f64> = race.laps[&v]
             .values()
@@ -2732,6 +2747,19 @@ fn root_at_with_options(
                 .ok_or(format!("car {v}: no compound on lap {done}"))?
         };
         let tread = is_us.then(|| life.map(|l| l - wear)).flatten();
+        // Match live `Worker::reroot` (`worker.rs`): use the calibrated push burn for our car at
+        // the current compound and wetness so move generation and simulated rollouts share the
+        // same push-burn distribution and recorded saving laps never pull root push burn down.
+        let car_burn = if is_us {
+            let fitted = cal.our_mean_use_per_lap(&compound, wetness);
+            if fitted.is_finite() && fitted > 0.0 {
+                fitted
+            } else {
+                fallback_burn
+            }
+        } else {
+            fallback_burn
+        };
         let our_fuel = if is_us {
             if post_stop_refilled && stopped_on_done {
                 let start_load = |target_lap: i64| match uses_energy {
@@ -2745,17 +2773,17 @@ fn root_at_with_options(
                 let next_start = start_load(done + 1);
                 // On tracks where the pit box sits after the start/finish line (e.g. Monza,
                 // Watkins Glen), `done + 1` starts BEFORE the box so its line reading is still
-                // pre-refill (`<= our_burn`). Reconstruct the post-box refilled load from
+                // pre-refill (`<= car_burn`). Reconstruct the post-box refilled load from
                 // `done + 2`'s start load plus the out-lap burn.
                 let refilled = match next_start {
-                    Some(l) if l > our_burn => l,
+                    Some(l) if l > car_burn => l,
                     _ => start_load(done + 2)
-                        .map(|l2| (l2 + our_burn).min(tank))
+                        .map(|l2| (l2 + car_burn).min(tank))
                         .unwrap_or(tank),
                 };
-                refilled - our_burn
+                (refilled - car_burn).max(0.0)
             } else {
-                race.load_at_end(v, done).ok_or("no fuel of ours")? - our_burn
+                (race.load_at_end(v, done).ok_or("no fuel of ours")? - car_burn).max(0.0)
             }
         } else {
             0.0
@@ -2771,7 +2799,7 @@ fn root_at_with_options(
             tyres: CornerTyre::matched(&compound, tyre_age, tread),
             // A rival's are the seeds' to replace
             fuel: our_fuel,
-            burn_per_lap: our_burn,
+            burn_per_lap: car_burn,
             tank,
             heavy_damage: false,
             parts_detached: false,
@@ -3084,7 +3112,8 @@ fn benchmark_pr1_controller_recordings() {
             let w_level = weather_pre.map_or(0, |w| w.state.level);
             let is_outlap = actual_stops.contains(&lap);
             let reuse_cal = cached_cal.as_ref().and_then(|(fit_lap, s, l, cal)| {
-                let fresh = lap - *fit_lap < 4 && *s == w_step && *l == w_level && !is_outlap;
+                let fresh =
+                    *fit_lap >= 5 && lap - *fit_lap < 4 && *s == w_step && *l == w_level && !is_outlap;
                 fresh.then(|| cal.clone())
             });
             let (root_pr1, cal, t) =
@@ -3985,7 +4014,8 @@ fn benchmark_pr2_fuel_saving_recordings() {
             let w_level = weather_pre.map_or(0, |w| w.state.level);
             let is_outlap = actual_stops.contains(&lap);
             let reuse_cal = cached_cal.as_ref().and_then(|(fit_lap, s, l, cal)| {
-                let fresh = lap - *fit_lap < 4 && *s == w_step && *l == w_level && !is_outlap;
+                let fresh =
+                    *fit_lap >= 5 && lap - *fit_lap < 4 && *s == w_step && *l == w_level && !is_outlap;
                 fresh.then(|| cal.clone())
             });
             let (root, cal, t) = match root_at_with_options(&race, us, lap, false, true, reuse_cal)
@@ -5369,4 +5399,273 @@ fn multistop_and_rain_paired_stops_mean_never_false_banks() {
         "failed rain save must NEVER false-bank: {ev_rf:?}"
     );
     assert_eq!(rain_fail.state(), FuelSaveState::Idle);
+}
+
+#[test]
+fn replay_root_push_burn_does_not_drift_on_saving_or_short_shift_laps() {
+    use crate::engineer::{
+        strategy::SaveGoal,
+        tool::{
+            derived::fuel_save::{CurvePoint, FuelSaveProfile},
+            replay::LapTruth,
+        },
+        weather::{scenario::WeatherState, test_model},
+    };
+
+    const SRC: Source = Source {
+        name: "synthetic-watkins-saving",
+        path: "",
+        online: true,
+    };
+    let us = 9_i64;
+    let rival = 1_i64;
+    let med = Compound::from_name("Medium");
+    let session = SessionId {
+        session_type: "race".into(),
+        number: 1,
+    };
+
+    let mut laps = Vec::new();
+    let mut truth = BTreeMap::new();
+    let mut fuel_us = 75.0_f64;
+    let mut t_us = 0.0_f64;
+    let mut t_rival = 0.0_f64;
+
+    // 20 laps of a 57-lap, 75 L tank LMP2 race:
+    // - L1..=L4: clean push at 2.64 L/lap
+    // - L5..=L16: recorded lift-and-coast saving at 2.50 L/lap (coast 3.8%, fuel_saving_active = false)
+    // - L17..=L20: recorded short-shift saving at 2.50 L/lap (coast 0.0%, short_shift = true)
+    for lap in 1..=20_i64 {
+        let is_lico = (5..=16).contains(&lap);
+        let is_ss = lap >= 17;
+        let used_us = if is_lico || is_ss { 2.50 } else { 2.64 };
+        let lap_s = if is_lico || is_ss { 95.1 } else { 94.8 };
+        let start_us = fuel_us;
+        fuel_us -= used_us;
+
+        laps.push(LapRow {
+            session: session.clone(),
+            track: "Watkins Glen International".into(),
+            vehicle_id: us,
+            lap,
+            is_player: true,
+            car_model: "Oreca 07".into(),
+            class: "LMP2_ELMS".into(),
+            time_s: Some(lap_s),
+            complete: true,
+            green: true,
+            front_compound: Some(med.clone()),
+            rear_compound: Some(med.clone()),
+            wetness_avg_pct: Some(0.0),
+            track_temp_c: Some(30.0),
+            fuel_start_l: Some(start_us),
+            fuel_used_l: Some(used_us),
+            fuel_use_multiplier: Some(1.0),
+            tyre_wear_multiplier: Some(1.0),
+            start_s: Some(t_us),
+            observed_coast_save_pct: Some(if is_lico { 3.8 } else { 0.0 }),
+            observed_short_shift: is_ss,
+            fuel_saving_active: false,
+            ..LapRow::default()
+        });
+        truth.insert(
+            (us, lap),
+            LapTruth {
+                start_s: Some(t_us),
+                end_s: Some(t_us + lap_s),
+                fuel_start_l: Some(start_us),
+                fuel_used_l: Some(used_us),
+                wear_pct: Some(1.0),
+                life_start_pct: Some(100.0 - (lap - 1) as f64),
+                corners_changed: [false; 4],
+            },
+        );
+        t_us += lap_s;
+
+        laps.push(LapRow {
+            session: session.clone(),
+            track: "Watkins Glen International".into(),
+            vehicle_id: rival,
+            lap,
+            is_player: false,
+            car_model: "Oreca 07".into(),
+            class: "LMP2_ELMS".into(),
+            time_s: Some(94.8),
+            complete: true,
+            green: true,
+            front_compound: Some(med.clone()),
+            rear_compound: Some(med.clone()),
+            wetness_avg_pct: Some(0.0),
+            track_temp_c: Some(30.0),
+            fuel_use_multiplier: Some(1.0),
+            tyre_wear_multiplier: Some(1.0),
+            start_s: Some(t_rival),
+            ..LapRow::default()
+        });
+        truth.insert(
+            (rival, lap),
+            LapTruth {
+                start_s: Some(t_rival),
+                end_s: Some(t_rival + 94.8),
+                fuel_start_l: Some(75.0 - 2.64 * (lap - 1) as f64),
+                fuel_used_l: Some(2.64),
+                wear_pct: Some(1.0),
+                life_start_pct: Some(100.0 - (lap - 1) as f64),
+                corners_changed: [false; 4],
+            },
+        );
+        t_rival += 94.8;
+    }
+
+    let model = Arc::new(test_model::fitted());
+    let forecast = test_model::flat_forecast(0.0, 0, 5400.0);
+    let weather = vec![WeatherNow {
+        state: WeatherState {
+            t: 0.0,
+            level: 0,
+            water: 0.0,
+            step: 0,
+            track_c: 30.0,
+        },
+        forecast,
+        model,
+        surprise: None,
+        outlook: None,
+        at: 0.0,
+    }];
+    let fit = FitContext {
+        session,
+        track: "Watkins Glen International".into(),
+        class: "LMP2_ELMS".into(),
+        game_build: Some(15000),
+        cars: vec![
+            CarNow {
+                vehicle_id: us,
+                is_player: true,
+                class: "LMP2_ELMS".into(),
+                car_model: Some("Oreca 07".into()),
+                laps_completed: 20,
+                tank_capacity_l: Some(75.0),
+                energy_left_pct: Some(0.0),
+                in_garage: false,
+                finish_status: None,
+            },
+            CarNow {
+                vehicle_id: rival,
+                is_player: false,
+                class: "LMP2_ELMS".into(),
+                car_model: Some("Oreca 07".into()),
+                laps_completed: 20,
+                tank_capacity_l: Some(75.0),
+                energy_left_pct: Some(0.0),
+                in_garage: false,
+                finish_status: None,
+            },
+        ],
+        compounds: vec![med.clone()],
+        estimated_lap_time_s: Some(94.8),
+        track_temp_c: Some(30.0),
+        air_temp_c: Some(22.0),
+        tire_warmers: Some(true),
+        game_use_per_lap: None,
+        fuel_use_multiplier: Some(1.0),
+        tyre_wear_multiplier: Some(1.0),
+        min_stop_s: None,
+        live_damage: None,
+    };
+
+    let replayed = Replay {
+        fit,
+        us,
+        laps,
+        stops: Vec::new(),
+        stop_fuel_l: BTreeMap::new(),
+        truth,
+        weather,
+        green_s: Some(0.0),
+        clock_ends_s: None,
+        max_laps: Some(57),
+        extra_lap: false,
+        fuel_profiles: BTreeMap::new(),
+        saving_obs: BTreeMap::new(),
+        fuel_save_compute_us: Vec::new(),
+        coast_model: (1.2, 3.5e-4, 0),
+        fuel_capabilities: None,
+        short_shift: None,
+    };
+    let race = Race::new(&SRC, replayed);
+
+    let profile = FuelSaveProfile {
+        curve: vec![
+            CurvePoint {
+                save_pct: 0.0,
+                dt_ideal_s: 0.0,
+                dt_fixed_s: 0.0,
+            },
+            CurvePoint {
+                save_pct: 10.0,
+                dt_ideal_s: 0.5,
+                dt_fixed_s: 1.5,
+            },
+        ],
+        s_max: 10.0,
+        ranked_zones: Vec::new(),
+        uses_energy: false,
+        lap_burn: 2.64,
+        wot_burn_rate: 0.04,
+    };
+
+    for lap in [4_i64, 11, 12, 16, 20] {
+        let burn_med = race.burn(us, Some(lap)).expect("push burn median");
+        assert!(
+            (burn_med - 2.64).abs() < 1e-6,
+            "L{lap}: Race::burn drifted on saving laps ({burn_med:.4} vs 2.64)"
+        );
+
+        let (root, cal, t) =
+            root_at_with_options(&race, us, lap, false, true, None).expect("root at lap");
+        let root_us = root.cars.iter().find(|c| c.is_us).expect("our car");
+        let cal_burn = cal.our_mean_use_per_lap(&med, 0.0);
+        assert!(
+            (root_us.burn_per_lap - cal_burn).abs() < 1e-9,
+            "L{lap}: root.burn_per_lap ({:.4}) must match cal.our_mean_use_per_lap ({:.4})",
+            root_us.burn_per_lap,
+            cal_burn
+        );
+        assert!(
+            (root_us.burn_per_lap - 2.64).abs() < 0.02,
+            "L{lap}: root.burn_per_lap drifted on saving laps ({:.4} vs 2.64)",
+            root_us.burn_per_lap
+        );
+
+        if matches!(lap, 11 | 12 | 16) {
+            let sess = search_from(&race, root, cal, t, SearchConfig::default())
+                .expect("search session")
+                .with_fuel_profile(Some(profile.clone()));
+            assert!(
+                sess.moves().iter().any(|m| matches!(
+                    m,
+                    Move::StayOutSave {
+                        goal: SaveGoal::CutStopAcrossRace,
+                        ..
+                    }
+                )),
+                "L{lap}: expected CutStopAcrossRace saving move at 2.64 L/lap push burn, got {:?}",
+                sess.moves()
+            );
+        }
+    }
+
+    // Also verify Race::burn falls back cleanly when every lap > 1 is a saving lap.
+    let mut all_saving_race = race;
+    for row in all_saving_race.laps.get_mut(&us).unwrap().values_mut() {
+        row.observed_coast_save_pct = Some(4.0);
+    }
+    let fallback = all_saving_race
+        .burn(us, Some(10))
+        .expect("fallback burn when all laps are saving");
+    assert!(
+        fallback.is_finite() && fallback > 2.4 && fallback < 2.7,
+        "unexpected all-saving fallback burn: {fallback}"
+    );
 }
