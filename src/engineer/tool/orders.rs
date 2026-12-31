@@ -472,7 +472,7 @@ fn apply_args(
                     orders.resolve_stint_target(current_stint, true),
                     StintFuelTarget::Auto { .. }
                 );
-                if still_pinned {
+                if !race_wide_fuel_set && still_pinned {
                     orders
                         .stint_fuel
                         .insert(current_stint, StintFuelTarget::Auto { max_save_pct: None });
@@ -833,6 +833,28 @@ mod tests {
             engineer.orders().resolve_stint_target(1, false),
             StintFuelTarget::Push,
             "explicit default_fuel=Push must clear synthetic current-stint Auto pin"
+        );
+
+        // Passing accept_save_plan: true together with final_stint_fuel: push in the SAME call
+        // must NOT insert a synthetic current-stint Auto pin that shadows final_stint_fuel!
+        hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
+        hard_tool
+            .handle(json!({
+                "accept_save_plan": true,
+                "final_stint_fuel": { "mode": "push" }
+            }))
+            .await
+            .unwrap();
+        let orders_combo = engineer.orders();
+        assert!(orders_combo.accept_save_plan);
+        assert!(
+            orders_combo.stint_fuel.is_empty(),
+            "same-call accept_save_plan + final_stint_fuel must not inject synthetic stint_fuel pin: {orders_combo:?}"
+        );
+        assert_eq!(
+            orders_combo.resolve_stint_target(1, true),
+            StintFuelTarget::Push,
+            "final_stint_fuel=Push set alongside accept_save_plan must stay Push on final stint: {orders_combo:?}"
         );
     }
 }

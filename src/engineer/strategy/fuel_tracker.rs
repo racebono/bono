@@ -506,6 +506,10 @@ pub struct FuelSaveTracker {
     /// stops more.
     last_offered_save_stops_mean: Option<f64>,
     last_offered_save_pct: Option<f64>,
+    /// Most recent `Move::StayOut` `stops_mean` seen in this stint (cached before `DriverOrder`
+    /// replaces `Move::StayOut` in `SearchSession`), used by `WeakSaveOrder` to tell whether an
+    /// explicit order already cuts stops after a weather shift.
+    last_plain_stay_stops_mean: Option<f64>,
     /// `(last_snap_at_s, consecutive_snaps)` while `|req_save_pct - announced_save_pct| >= 1.0`.
     pending_target_shift: Option<(f64, u32)>,
     /// Last lap on which any fuel-saving status, confirmation, or coaching cue was emitted.
@@ -631,6 +635,7 @@ impl FuelSaveTracker {
         self.paired_failed_snapshots = 0;
         self.last_offered_save_stops_mean = None;
         self.last_offered_save_pct = None;
+        self.last_plain_stay_stops_mean = None;
         self.pending_target_shift = None;
         self.last_update_lap = None;
         self.needs_recovery_confirm = false;
@@ -705,6 +710,13 @@ impl FuelSaveTracker {
 
         if tick.in_pit_lane {
             return events;
+        }
+
+        if let Some(plain) = tick
+            .strategy
+            .and_then(|s| s.plans.iter().find(|p| matches!(p.r#move, Move::StayOut)))
+        {
+            self.last_plain_stay_stops_mean = Some(plain.expected.stops_mean);
         }
 
         let prev_accept_save_plan = self.last_accept_save_plan;
@@ -889,9 +901,9 @@ impl FuelSaveTracker {
                             .plans
                             .iter()
                             .find(|p| matches!(p.r#move, Move::StayOut))
-                            .is_some_and(|st| {
-                                st.expected.stops_mean - order_stops >= WEAK_ORDER_EXTRA_STOPS_MIN
-                            });
+                            .map(|st| st.expected.stops_mean)
+                            .or(self.last_plain_stay_stops_mean)
+                            .is_some_and(|ps| ps - order_stops >= WEAK_ORDER_EXTRA_STOPS_MIN);
                         let matches_offered_pct = self
                             .last_offered_save_pct
                             .is_some_and(|offered_pct| req_save_pct >= offered_pct - 0.5);
@@ -1094,16 +1106,20 @@ impl FuelSaveTracker {
                 .iter()
                 .find(|p| matches!(p.r#move, Move::StayOut));
             let save_plan = live_save
-                .filter(|p| matches!(p.r#move, Move::StayOutSave { goal: g, .. } if g == goal))
+                .filter(|p| {
+                    p.expected.p_dry <= MAX_P_DRY_GATE
+                        && matches!(p.r#move, Move::StayOutSave { goal: g, .. } if g == goal)
+                })
                 .or_else(|| {
                     snap.plans.iter().find(|p| {
-                        matches!(
-                            p.r#move,
-                            Move::StayOutSave {
-                                goal: g,
-                                ..
-                            } if g == goal
-                        )
+                        p.expected.p_dry <= MAX_P_DRY_GATE
+                            && matches!(
+                                p.r#move,
+                                Move::StayOutSave {
+                                    goal: g,
+                                    ..
+                                } if g == goal
+                            )
                     })
                 });
             if let Some(plain) = plain_stay {
@@ -1221,10 +1237,17 @@ impl FuelSaveTracker {
         }
 
         // Check TargetBanked dual gate before Aborted so banking cleanly reports TargetBanked
-        // rather than Aborted when StayOut retakes plans[0]. Skip while a live stop-cutting save
-        // still cuts >= ACCEPT_SAVE_MIN_STOPS_CUT stops vs plain StayOut (e.g. ExactLap reached
-        // at push while CutStopAcrossRace still removes a later stop).
-        if !live_save_still_cuts_stop && self.check_target_banked(tick, false, paired_banked_now) {
+        // rather than Aborted when StayOut retakes plans[0].
+        // - Skip while a live stop-cutting save still cuts >= ACCEPT_SAVE_MIN_STOPS_CUT stops.
+        // - For `CutStopAcrossRace` with a paired baseline, rely exclusively on the paired
+        //   `stops_mean` gate above so a disappeared/failed save under `ExactLap` emits `Aborted`
+        //   rather than falsely banking on reaching `ExactLap`.
+        let use_paired_only = active_goal == Some(SaveGoal::CutStopAcrossRace)
+            && self.baseline_push_stops_mean.is_some();
+        if !live_save_still_cuts_stop
+            && !use_paired_only
+            && self.check_target_banked(tick, false, paired_banked_now)
+        {
             self.state = FuelSaveState::TargetBanked;
             self.banked_this_stint = true;
             self.active_save_pct = None;
@@ -1250,13 +1273,15 @@ impl FuelSaveTracker {
             && !top_is_save
             && !(tick.orders.accept_save_plan && has_live_save_in_plans);
         if post_adoption_not_saving {
-            let in_dual_gate_band = top.is_some_and(|p| {
-                matches!(p.r#move, Move::StayOut)
-                    && p.expected.p_dry <= MAX_P_DRY_GATE
-                    && plain_stay_reaches_target(p, tick.orders, FINAL_STINT_MAX_STOP_SHARE)
-            }) && tick
-                .push_margin_laps_to_target
-                .is_some_and(|m| m.is_finite() && m >= 0.0);
+            let in_dual_gate_band = !use_paired_only
+                && top.is_some_and(|p| {
+                    matches!(p.r#move, Move::StayOut)
+                        && p.expected.p_dry <= MAX_P_DRY_GATE
+                        && plain_stay_reaches_target(p, tick.orders, FINAL_STINT_MAX_STOP_SHARE)
+                })
+                && tick
+                    .push_margin_laps_to_target
+                    .is_some_and(|m| m.is_finite() && m >= 0.0);
             if in_dual_gate_band || self.banked_snapshots > 0 || self.paired_banked_snapshots > 0 {
                 self.abort_snapshots = 0;
                 self.last_abort_snap_at_s = None;
@@ -1314,6 +1339,19 @@ impl FuelSaveTracker {
 
         self.active_goal = Some(goal);
         self.active_save_pct = Some(req_save_pct);
+        if let Some(p) = live_save
+            && matches!(
+                p.r#move,
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash,
+                    ..
+                }
+            )
+            && p.expected.p_dry <= MAX_P_DRY_GATE
+        {
+            self.last_offered_save_stops_mean = Some(p.expected.stops_mean);
+            self.last_offered_save_pct = Some(req_save_pct);
+        }
         if let Some(prev_announced) = self.announced_save_pct
             && (req_save_pct - prev_announced).abs() >= TARGET_SHIFT_MIN_PCT
         {
@@ -1620,6 +1658,7 @@ impl FuelSaveTracker {
         );
         self.conflict_warned_stint = Some(current_stint);
         self.last_offered_save_stops_mean = Some(adv.expected.stops_mean);
+        self.last_offered_save_pct = Some(req_save_pct);
         events.push(FuelSaveEvent::OrderConflict {
             cue,
             active_target: super::orders::StintFuelTarget::Push,
@@ -5780,18 +5819,301 @@ mod tests {
             );
         }
 
-        // Case C: Rain forecast arrived BEFORE pilot set SavePct(4.2): plain_stay=3.0, order=2.0
-        // (cuts a full stop vs plain_stay, even though 2.0 >= old dry offered 1.0 + 0.5) -> no warn!
+        // Case C: Rain forecast arrived BEFORE pilot set SavePct(4.2): SearchSession publishes
+        // StayOut(3.0) while in Auto, then replaces Move::StayOut with DriverOrder(4.2%, 2.0)
+        // (no StayOut inside the DriverOrder snapshot!). Cuts a full stop vs cached StayOut(3.0)
+        // -> must NOT warn!
         let mut t_c = FuelSaveTracker::new();
         let _ = t_c.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_prop), &default_orders, &profile));
+        let mut stay3 = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+        stay3.expected.stops_mean = 3.0;
+        let s_rain = StrategySnapshot {
+            at_s: 400.0,
+            root_lap: 8,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![stay3],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let _ = t_c.tick(&make_tick(8, 0, AutoFuelSaving::Propose, Some(&s_rain), &default_orders, &profile));
         for (lap, at_s) in [(9_u32, 500.0), (10, 600.0)] {
-            let s = make_driver_snap(at_s, 4.2, 2.0, Some(3.0));
+            // Live snapshots under DriverOrder do NOT contain Move::StayOut!
+            let s = make_driver_snap(at_s, 4.2, 2.0, None);
             let ev = t_c.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord42, &profile));
             assert!(
                 !ev.iter().any(|e| matches!(e, FuelSaveEvent::WeakSaveOrder { .. })),
-                "order already cutting 1.0 stop vs plain StayOut after rain shift must not warn: {ev:?}"
+                "order cutting 1.0 stop vs cached pre-order StayOut(3.0) must not warn: {ev:?}"
             );
         }
+
+        // Case D: OrderConflict offers 4.0% under a Push order, pilot pins SavePct(4.0) on stint 1
+        // (multi-stint offer -> DriverOrder simulates 2.0 stops) -> must NOT warn!
+        let mut t_d = FuelSaveTracker::new();
+        let mut adv4 = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 4.0),
+            },
+            0.0,
+            10.0,
+            2,
+            None,
+        );
+        adv4.expected.stops_mean = 1.0;
+        let s_conf = StrategySnapshot {
+            at_s: 100.0,
+            root_lap: 5,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![stay2.clone()],
+            advisory_save: Some(adv4),
+            rivals: Vec::new(),
+        };
+        let mut push_ord = DriverStrategyOrders::default();
+        push_ord.stint_fuel.insert(1, StintFuelTarget::Push);
+        let ev_conf = t_d.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_conf), &push_ord, &profile));
+        assert!(ev_conf.iter().any(|e| matches!(e, FuelSaveEvent::OrderConflict { .. })));
+        let mut ord40 = DriverStrategyOrders::default();
+        ord40.stint_fuel.insert(1, StintFuelTarget::SavePct(4.0));
+        for (lap, at_s) in [(6_u32, 200.0), (7, 300.0)] {
+            let s = make_driver_snap(at_s, 4.0, 2.0, None);
+            let ev = t_d.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord40, &profile));
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::WeakSaveOrder { .. })),
+                "pinning exact OrderConflict offered 4.0% must not warn: {ev:?}"
+            );
+        }
+
+        // Case E: ActiveAuto initiates at 5.0%, live target shifts down to 3.4%, then pilot pins
+        // SavePct(3.4) -> must NOT warn against the stale 5.0% initial offer!
+        let mut t_e = FuelSaveTracker::new();
+        let accepted = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let mut save5 = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 5.0),
+            },
+            0.0,
+            5.0,
+            2,
+            None,
+        );
+        save5.expected.stops_mean = 1.0;
+        let mut save34 = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 3.4),
+            },
+            0.0,
+            5.0,
+            2,
+            None,
+        );
+        save34.expected.stops_mean = 1.0;
+        let s_init = StrategySnapshot {
+            at_s: 100.0,
+            root_lap: 5,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![save5, stay2.clone()],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let _ = t_e.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_init), &accepted, &profile));
+        let s_shift = StrategySnapshot {
+            at_s: 200.0,
+            root_lap: 8,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![save34, stay2],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let _ = t_e.tick(&make_tick(8, 0, AutoFuelSaving::Propose, Some(&s_shift), &accepted, &profile));
+        let mut ord34 = DriverStrategyOrders::default();
+        ord34.stint_fuel.insert(1, StintFuelTarget::SavePct(3.4));
+        for (lap, at_s) in [(9_u32, 300.0), (10, 400.0)] {
+            let s = make_driver_snap(at_s, 3.4, 2.0, None);
+            let ev = t_e.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord34, &profile));
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::WeakSaveOrder { .. })),
+                "pinning shifted live target 3.4% must not warn against old 5.0% offer: {ev:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_lap_failed_save_aborts_and_infeasible_plans1_save_does_not_corrupt_banked_baseline() {
+        let profile = test_profile();
+
+        // 1. CutStopAcrossRace + ExactLap(20): when CutStopAcrossRace fails and disappears while
+        //    push still needs 2.0 stops (reaching L20 with +0.50 margin), MUST emit Aborted, NOT
+        //    TargetBanked!
+        let orders_exact = DriverStrategyOrders {
+            accept_save_plan: true,
+            stop_lap: Some(crate::engineer::strategy::orders::StopLapOrder::ExactLap(20)),
+            ..DriverStrategyOrders::default()
+        };
+        let stop20 = Some(StopForecast {
+            share: 1.0,
+            lap_p10: 20,
+            lap_median: 20,
+            lap_p90: 20,
+            compound: Compound::from_name("Medium"),
+            compound_share: 1.0,
+            tyre_action: StopTyreAction::Keep,
+        });
+        let mut save = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 5.0),
+            },
+            0.0,
+            1.0,
+            2,
+            stop20.clone(),
+        );
+        save.expected.stops_mean = 1.0;
+        let mut stay2 = plan_summary(Move::StayOut, 0.0, 0.0, 0, stop20);
+        stay2.expected.stops_mean = 2.0;
+
+        let mut t_ex = FuelSaveTracker::new();
+        let s0 = StrategySnapshot {
+            at_s: 100.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![save, stay2.clone()],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let mut tk0 = make_tick(10, 0, AutoFuelSaving::Propose, Some(&s0), &orders_exact, &profile);
+        tk0.push_margin_laps_to_target = Some(0.50);
+        let _ = t_ex.tick(&tk0);
+        assert_eq!(t_ex.state(), FuelSaveState::ActiveAuto);
+
+        // Save fails and vanishes from plans while plain StayOut still needs 2.0 stops.
+        let s1 = StrategySnapshot {
+            at_s: 200.0,
+            root_lap: 11,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![stay2.clone()],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let mut tk1 = make_tick(11, 0, AutoFuelSaving::Propose, Some(&s1), &orders_exact, &profile);
+        tk1.push_margin_laps_to_target = Some(0.50);
+        let ev1 = t_ex.tick(&tk1);
+        assert!(!ev1.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })));
+
+        let mut s2 = s1;
+        s2.at_s = 300.0;
+        s2.root_lap = 12;
+        let mut tk2 = make_tick(12, 0, AutoFuelSaving::Propose, Some(&s2), &orders_exact, &profile);
+        tk2.push_margin_laps_to_target = Some(0.50);
+        let ev2 = t_ex.tick(&tk2);
+        assert!(
+            ev2.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })),
+            "disappeared CutStopAcrossRace under ExactLap must emit Aborted, not TargetBanked: {ev2:?}"
+        );
+        assert!(!ev2.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })));
+
+        // 2. Multi-stop 3->2 bank where an infeasible (p_dry = 0.25) next-tier 2->1 CutStopAcrossRace
+        //    is retained in plans[1..]: must NOT shift baseline down or turn TargetBanked into Aborted!
+        let accepted = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let mut stay3 = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+        stay3.expected.stops_mean = 3.0;
+        let mut save_3to2 = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 5.0),
+            },
+            0.0,
+            2.0,
+            2,
+            None,
+        );
+        save_3to2.expected.stops_mean = 2.0;
+
+        let mut t_dry = FuelSaveTracker::new();
+        let sd0 = StrategySnapshot {
+            at_s: 100.0,
+            root_lap: 5,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 3,
+            plans: vec![save_3to2, stay3],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let _ = t_dry.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&sd0), &accepted, &profile));
+        assert_eq!(t_dry.state(), FuelSaveState::ActiveAuto);
+
+        // Pilot banks 3->2: plain StayOut drops to 2.0 (p_dry=0.0), while plans[1] has an
+        // infeasible 2->1 CutStopAcrossRace with p_dry=0.25!
+        let mut stay_banked = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+        stay_banked.expected.stops_mean = 2.0;
+        let mut infeasible_next_tier = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 8.0),
+            },
+            0.25,
+            -5.0,
+            0,
+            None,
+        );
+        infeasible_next_tier.expected.stops_mean = 1.0;
+
+        let sd1 = StrategySnapshot {
+            at_s: 200.0,
+            root_lap: 15,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 3,
+            plans: vec![stay_banked.clone(), infeasible_next_tier.clone()],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let _ = t_dry.tick(&make_tick(15, 0, AutoFuelSaving::Propose, Some(&sd1), &accepted, &profile));
+        let mut sd2 = sd1;
+        sd2.at_s = 300.0;
+        sd2.root_lap = 16;
+        let ev_d2 = t_dry.tick(&make_tick(16, 0, AutoFuelSaving::Propose, Some(&sd2), &accepted, &profile));
+        assert!(
+            ev_d2.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
+            "infeasible p_dry=0.25 plans[1] save must not corrupt baseline or turn bank into Aborted: {ev_d2:?}"
+        );
     }
 
     #[test]
