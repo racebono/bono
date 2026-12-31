@@ -548,6 +548,8 @@ impl StrategyController {
             } else {
                 self.stop_requested = false;
                 self.reissue_box = None;
+                self.staged_setup = None;
+                self.staged_stop_lap = None;
                 self.flip_tracker.commit(Some("stay out".into()), None, None);
             }
         }
@@ -972,19 +974,35 @@ impl StrategyController {
                             lap_median,
                             compound,
                         } => {
-                            let follows_in_window = top
+                            let valid_follows = top
                                 .r#move
                                 .stays_out()
                                 .then_some(top.follows.as_ref())
                                 .flatten()
                                 .filter(|follows| {
-                                    let laps_until =
-                                        follows.lap_median.saturating_sub(tick.race.lap);
-                                    (1..=APPROACHING_WINDOW_MAX_LAPS).contains(&laps_until)
-                                        && follows.share >= self.thresholds.follows_min_share
+                                    follows.share >= self.thresholds.follows_min_share
                                 });
+                            let approaching_in_window = valid_follows.filter(|follows| {
+                                follows
+                                    .lap_median
+                                    .checked_sub(tick.race.lap)
+                                    .is_some_and(|laps_until| {
+                                        (1..=APPROACHING_WINDOW_MAX_LAPS).contains(&laps_until)
+                                    })
+                            });
+                            // When a stop is already staged and a confirmed 3-restart shift lands
+                            // on `tick.race.lap` (e.g. restart 3 from late lap N-1 publishing just
+                            // after crossing S/F into lap N), refresh the staged pit menu and keep
+                            // `staged_stop_lap` armed for Section 4b's lap-0 fallback instead of
+                            // wiping staging.
+                            let restage_in_window = approaching_in_window.or_else(|| {
+                                (!tick.past_pit_entry)
+                                    .then_some(valid_follows)
+                                    .flatten()
+                                    .filter(|follows| follows.lap_median == tick.race.lap)
+                            });
                             if self.staged_stop_lap.is_some() {
-                                if let Some(follows) = follows_in_window {
+                                if let Some(follows) = restage_in_window {
                                     // Refresh the staged pit menu to match the shifted stop/tyre action.
                                     let setup = approaching_setup(follows);
                                     self.staged_setup = Some(setup.clone());
@@ -1037,7 +1055,7 @@ impl StrategyController {
                                         )));
                                     }
                                 }
-                            } else if tick.strategy_calls && follows_in_window.is_none() {
+                            } else if tick.strategy_calls && approaching_in_window.is_none() {
                                 let display_compound = top.follows.as_ref().map_or_else(
                                     || (!compound.eq_ignore_ascii_case("keep")).then_some(compound),
                                     follows_speech_compound,
@@ -7503,6 +7521,244 @@ mod tests {
                 } if setup.for_this_lap && c.eq_ignore_ascii_case("Medium")
             )),
             "unconfirmed single-root Wet blip in Section 4b must not poison staged_setup for lap 31 fallback: {ev31:?}"
+        );
+    }
+
+    #[test]
+    fn unplayed_flipped_back_box_now_clears_staging_so_stay_out_restages_cleanly() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // Lap 28 stages lap 30 Medium.
+        let mut t28 = base_tick(28);
+        t28.race.session_time_s = 2600.0;
+        t28.strategy = Some(StrategySnapshot {
+            at_s: 2600.0,
+            root_lap: 28,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 30,
+                lap_p10: 29,
+                lap_p90: 31,
+                share: 0.95,
+                compound: medium(),
+                compound_share: 0.95,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        assert!(!ctrl.tick(&t28).is_empty());
+
+        // Lap 30 rain re-root settles on BoxNow(Wet), overwriting staged_setup to Wet.
+        let mut box_wet = box_plan(1, wet(), true);
+        box_wet.lead_over_next = Some(LeadDelta {
+            pos_mean: 2.0,
+            pos_se: 0.1,
+            time_s_mean: 15.0,
+            time_s_se: 0.5,
+        });
+        box_wet.lead_over_distinct_call = box_wet.lead_over_next;
+        box_wet.lead_over_stay_out = box_wet.lead_over_next;
+        box_wet.lead_over_other_kind = box_wet.lead_over_next;
+        box_wet.stay_out_over_dry_cap = false;
+        box_wet.held_for = 3;
+        let mut t30_wet = base_tick(30);
+        t30_wet.race.session_time_s = 2800.0;
+        t30_wet.strategy = Some(StrategySnapshot {
+            at_s: 2800.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::WeatherChanged,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![box_wet],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        assert!(!ctrl.tick(&t30_wet).is_empty());
+
+        // Call is dropped unstarted by flipped_back before playing (`already_played == false`).
+        ctrl.on_box_call_flipped_back(30, 0, false);
+
+        // Next settled StayOut forecasts lap 31 Medium -> must re-stage Medium (rewriting pit menu).
+        let stay_l31_med = StrategySnapshot {
+            at_s: 2820.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::WeatherChanged,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 31,
+                lap_p10: 30,
+                lap_p90: 32,
+                share: 0.95,
+                compound: medium(),
+                compound_share: 0.95,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let mut t30_stay = base_tick(30);
+        t30_stay.race.session_time_s = 2820.0;
+        t30_stay.strategy = Some(stay_l31_med.clone());
+        let ev_restage = ctrl.tick(&t30_stay);
+        assert!(
+            ev_restage.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak { setup, .. }
+                    if !setup.for_this_lap
+                        && setup
+                            .tyres
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case("Medium"))
+            )),
+            "StayOut after unplayed flipped-back BoxNow(Wet) must re-stage Medium to rewrite pit menu: {ev_restage:?}"
+        );
+
+        // Lap 31 near pit entry with retained lap-30 snapshot: lap-0 fallback MUST box Medium.
+        let mut t31 = base_tick(31);
+        t31.race.session_time_s = 2900.0;
+        t31.time_to_pit_entry_s = Some(25.0);
+        t31.strategy = Some(stay_l31_med);
+        let ev31 = ctrl.tick(&t31);
+        assert!(
+            ev31.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    setup,
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::BoxNow {
+                            compound: Some(c),
+                            ..
+                        },
+                        ..
+                    }),
+                    ..
+                } if setup.for_this_lap && c.eq_ignore_ascii_case("Medium")
+            )),
+            "lap 31 fallback must box Medium, not dropped BoxNow's Wet: {ev31:?}"
+        );
+    }
+
+    #[test]
+    fn follows_shift_landing_on_current_lap_refreshes_staging_and_preserves_lap0_fallback() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // Lap 28 stages lap 31 Medium.
+        let mut t28 = base_tick(28);
+        t28.race.session_time_s = 2600.0;
+        t28.strategy = Some(StrategySnapshot {
+            at_s: 2600.0,
+            root_lap: 28,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 31,
+                lap_p10: 30,
+                lap_p90: 32,
+                share: 0.95,
+                compound: medium(),
+                compound_share: 0.95,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        assert!(!ctrl.tick(&t28).is_empty());
+
+        let wet_l31 = |at_s: f64, root_lap: u32| StrategySnapshot {
+            at_s,
+            root_lap,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::WeatherChanged,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 31,
+                lap_p10: 30,
+                lap_p90: 32,
+                share: 0.90,
+                compound: wet(),
+                compound_share: 0.90,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+
+        // Restarts 1 and 2 on laps 29 and 30 shift forecast to L31 Wet (< follows_min_restarts = 3).
+        let mut t29 = base_tick(29);
+        t29.race.session_time_s = 2700.0;
+        t29.strategy = Some(wet_l31(2700.0, 29));
+        let _ = ctrl.tick(&t29);
+
+        let mut t30 = base_tick(30);
+        t30.race.session_time_s = 2800.0;
+        t30.strategy = Some(wet_l31(2800.0, 30));
+        let _ = ctrl.tick(&t30);
+
+        // Restart 3 from late lap 30 (`root_lap = 30`) publishes just after crossing into lap 31.
+        // FollowsShift fires with `lap_median = 31 == tick.race.lap` (`laps_until == 0`).
+        let late_l30 = wet_l31(2895.0, 30);
+        let mut t31_shift = base_tick(31);
+        t31_shift.race.session_time_s = 2905.0;
+        t31_shift.time_to_pit_entry_s = Some(70.0);
+        t31_shift.strategy = Some(late_l30.clone());
+        let ev_shift = ctrl.tick(&t31_shift);
+        assert!(
+            ev_shift.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    setup,
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::StopShifted {
+                            lap_median: 31,
+                            compound: Some(c),
+                        },
+                        ..
+                    }),
+                    ..
+                } if !setup.for_this_lap
+                    && setup.tyres.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("Wet"))
+                    && c.eq_ignore_ascii_case("Wet")
+            )),
+            "FollowsShift landing on current lap must refresh pit menu to Wet instead of clearing staging: {ev_shift:?}"
+        );
+
+        // Later on lap 31 near pit entry with no fresh lap-31 root: lap-0 fallback MUST fire BoxNow(Wet).
+        let mut t31_fb = base_tick(31);
+        t31_fb.race.session_time_s = 2950.0;
+        t31_fb.time_to_pit_entry_s = Some(25.0);
+        t31_fb.strategy = Some(late_l30);
+        let ev_fb = ctrl.tick(&t31_fb);
+        assert!(
+            ev_fb.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    setup,
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::BoxNow {
+                            compound: Some(c),
+                            ..
+                        },
+                        ..
+                    }),
+                    ..
+                } if setup.for_this_lap && c.eq_ignore_ascii_case("Wet")
+            )),
+            "lap-0 fallback after current-lap FollowsShift must remain armed and box for Wet: {ev_fb:?}"
         );
     }
 }

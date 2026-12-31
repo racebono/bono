@@ -1153,11 +1153,14 @@ impl Data {
         let strategy_now = match searched {
             Some(searched) => {
                 let fuel_stint = match &fuel_plan {
-                    Some(plan) => match player_live_fuel_state(conn, plan.uses_energy)? {
-                        Some((vehicle, Some(live_level), current_lap, lap_fraction)) => {
-                            Some((vehicle, plan.stint_now_text(live_level, current_lap, lap_fraction)))
-                        }
-                        _ => None,
+                    Some(plan) => match live_fuel_plan_state(conn, plan)? {
+                        Some(state) => state.live_level.map(|live_level| {
+                            (
+                                state.vehicle_id,
+                                plan.stint_now_text(live_level, state.lap, state.lap_fraction),
+                            )
+                        }),
+                        None => None,
                     },
                     None => None,
                 };
@@ -7200,11 +7203,15 @@ impl Stream {
                 problems.push(format!("strategy_now: {e}"));
             }
             if let Some(plan) = strategy.fuel_plan() {
-                match player_live_fuel_state(conn, plan.uses_energy) {
-                    Ok(Some((_, live_level, lap, lap_fraction))) => {
-                        if let Err(e) =
-                            feed::write_fuel_plan_now(conn, &plan, live_level, lap, lap_fraction)
-                        {
+                match live_fuel_plan_state(conn, &plan) {
+                    Ok(Some(state)) => {
+                        if let Err(e) = feed::write_fuel_plan_now(
+                            conn,
+                            &plan,
+                            state.live_level,
+                            state.lap,
+                            state.lap_fraction,
+                        ) {
                             problems.push(format!("fuel_plan_now: {e}"));
                         }
                     }
@@ -8571,15 +8578,27 @@ fn pit_services(st: &Row) -> (Option<String>, Option<String>) {
     (list("selected"), list("active"))
 }
 
+struct PlayerLiveFuelState {
+    vehicle_id: i64,
+    live_level: Option<f64>,
+    lap: u32,
+    lap_fraction: f64,
+    pit_stops: u32,
+    in_race: bool,
+    session_time_s: f64,
+}
+
 fn player_live_fuel_state(
     conn: &Connection,
     uses_energy: bool,
-) -> rusqlite::Result<Option<(i64, Option<f64>, u32, f64)>> {
+) -> rusqlite::Result<Option<PlayerLiveFuelState>> {
     let Some(r) = row(
         conn,
-        "SELECT c.vehicle_id, c.fuel_l, c.energy_left_pct, c.lap, s.lap_fraction \
+        "SELECT c.vehicle_id, c.fuel_l, c.energy_left_pct, c.lap, c.pit_stops, \
+         s.lap_fraction, r.session_type, r.session_time_s \
          FROM cars_now c \
          LEFT JOIN stints s ON s.stint_id = c.current_stint_id \
+         LEFT JOIN race_state r ON 1 = 1 \
          WHERE c.is_player = 1 LIMIT 1",
         [],
     )?
@@ -8599,12 +8618,35 @@ fn player_live_fuel_state(
         .i("lap")
         .and_then(|l| u32::try_from(l.max(0)).ok())
         .unwrap_or(0);
+    let pit_stops = r
+        .i("pit_stops")
+        .and_then(|s| u32::try_from(s.max(0)).ok())
+        .unwrap_or(0);
     let lap_fraction = r
         .f("lap_fraction")
         .filter(|f| f.is_finite())
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
-    Ok(Some((vehicle_id, live_level, lap, lap_fraction)))
+    let in_race = r.text("session_type") == Some("race");
+    let session_time_s = r.f("session_time_s").unwrap_or(f64::NAN);
+    Ok(Some(PlayerLiveFuelState {
+        vehicle_id,
+        live_level,
+        lap,
+        lap_fraction,
+        pit_stops,
+        in_race,
+        session_time_s,
+    }))
+}
+
+fn live_fuel_plan_state(
+    conn: &Connection,
+    plan: &crate::engineer::strategy::fuel_plan::FuelPlan,
+) -> rusqlite::Result<Option<PlayerLiveFuelState>> {
+    Ok(player_live_fuel_state(conn, plan.uses_energy)?.filter(|state| {
+        state.in_race && plan.matches_live(state.pit_stops, state.lap, state.session_time_s)
+    }))
 }
 
 /// One stint's laps, and the green ones its averages come from.
@@ -19955,6 +19997,64 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn live_fuel_plan_state_rejects_non_race_post_stop_and_restarted_session_plans() {
+        use crate::engineer::strategy::{
+            fuel_plan::{FuelPlan, FuelPlanInput},
+            orders::DriverStrategyOrders,
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let rem = vec![15_u32; 50];
+        let orders = DriverStrategyOrders::default();
+        let plan = FuelPlan::build(FuelPlanInput {
+            at_s: 4000.0,
+            root_lap: 42,
+            root_pit_stops: 1,
+            uses_energy: false,
+            tank_capacity: 75.0,
+            push_burn: 2.60,
+            live_level: 37.7,
+            lap_fraction: 0.0,
+            simulated_remaining_laps: &rem,
+            orders: &orders,
+            is_final_stint: true,
+            is_next_stint_final: true,
+            default_margin_laps: 0.5,
+        })
+        .unwrap();
+
+        // Matching live race state -> accepted.
+        conn.execute_batch(
+            "INSERT INTO race_state (session_type, session_time_s) VALUES ('race', 4010.0); \
+             INSERT INTO cars_now (vehicle_id, is_player, lap, pit_stops, fuel_l) VALUES (1, 1, 42, 1, 37.7);",
+        )
+        .unwrap();
+        assert!(live_fuel_plan_state(&conn, &plan).unwrap().is_some());
+
+        // Pit stop completed (pit_stops 1 -> 2) before worker clears published FuelPlan -> rejected.
+        conn.execute("UPDATE cars_now SET pit_stops = 2, fuel_l = 75.0", [])
+            .unwrap();
+        assert!(live_fuel_plan_state(&conn, &plan).unwrap().is_none());
+
+        // Session restarted to Race 2 lap 1 -> rejected.
+        conn.execute("UPDATE cars_now SET pit_stops = 1, lap = 1", [])
+            .unwrap();
+        conn.execute("UPDATE race_state SET session_time_s = 15.0", [])
+            .unwrap();
+        assert!(live_fuel_plan_state(&conn, &plan).unwrap().is_none());
+
+        // Non-race session (qualifying) -> rejected.
+        conn.execute("UPDATE cars_now SET lap = 42, pit_stops = 1", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE race_state SET session_type = 'qualifying', session_time_s = 4050.0",
+            [],
+        )
+        .unwrap();
+        assert!(live_fuel_plan_state(&conn, &plan).unwrap().is_none());
     }
 
     #[test]

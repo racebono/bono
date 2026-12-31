@@ -561,8 +561,11 @@ fn playback_blocks_fuel_tracker(playback: &Playback) -> bool {
 fn resolve_prepare_to_finish(
     fuel_plan: Option<&crate::engineer::strategy::fuel_plan::FuelPlan>,
     current_lap: u32,
+    current_pit_stops: u32,
+    session_time_s: f64,
 ) -> Option<tool::ToFinish> {
-    Some(fuel_plan?.live_to_finish(current_lap))
+    let plan = fuel_plan.filter(|p| p.matches_live(current_pit_stops, current_lap, session_time_s))?;
+    Some(plan.live_to_finish(current_lap))
 }
 
 fn should_prepare_pit_shared(
@@ -2441,7 +2444,9 @@ impl Engineer {
             .as_ref()
             .map_or((0, 0), |w| (w.state.step, w.state.level));
         let strategy_snap = tool.strategy();
-        let fuel_plan = tool.fuel_plan();
+        let fuel_plan = tool
+            .fuel_plan()
+            .filter(|p| p.matches_live(race.pit_stops, race.lap, race.session_time_s));
         let cal_snap = tool.calibration();
         let orders = tool.orders();
         let uses_energy = fuel_plan
@@ -2609,6 +2614,7 @@ impl Engineer {
             let pending_pit_calls = self.strategy.pending_pit_calls.clone();
             let expected_lap = race.lap;
             let expected_pit_stops = race.pit_stops;
+            let expected_session_time_s = race.session_time_s;
             let fuel_plan_for_prep = fuel_plan.clone();
             let tx = self.strategy.ready_tx.clone();
             let tool = Arc::new(StrategyToolGuard::new(tool.clone()));
@@ -2720,6 +2726,8 @@ impl Engineer {
                             let to_finish = match resolve_prepare_to_finish(
                                 fuel_plan_for_prep.as_ref(),
                                 expected_lap,
+                                expected_pit_stops,
+                                expected_session_time_s,
                             ) {
                                 Some(tf) => tf,
                                 None => tool.get().to_finish().await.unwrap_or_default(),
@@ -12011,14 +12019,22 @@ mod tests {
             default_margin_laps: 0.5,
         })
         .unwrap();
-        let tf = resolve_prepare_to_finish(Some(&plan), 30)
+        let tf = resolve_prepare_to_finish(Some(&plan), 30, 0, 3005.0)
             .expect("FuelPlan must resolve ToFinish directly without querying derived thread");
         let fuel = tf.fuel_l.expect("fuel leave level");
         assert!((fuel.leave - 66.3).abs() < 0.2, "got {}", fuel.leave);
         assert!((fuel.per_lap - 2.60).abs() < 1e-6);
         assert!(
-            resolve_prepare_to_finish(None, 30).is_none(),
+            resolve_prepare_to_finish(None, 30, 0, 3005.0).is_none(),
             "without FuelPlan, PrepareAndSpeak falls back to derived to_finish()"
+        );
+        assert!(
+            resolve_prepare_to_finish(Some(&plan), 31, 1, 3100.0).is_none(),
+            "stale pre-stop FuelPlan (pit_stops mismatch) must fall back to derived to_finish()"
+        );
+        assert!(
+            resolve_prepare_to_finish(Some(&plan), 1, 0, 20.0).is_none(),
+            "stale previous-race FuelPlan (lap/session rollback) must fall back to derived to_finish()"
         );
     }
 

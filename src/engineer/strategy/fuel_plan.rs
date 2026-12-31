@@ -169,6 +169,16 @@ impl FuelPlan {
         }
     }
 
+    /// Whether this published plan still matches the live race state (same stint, non-regressing
+    /// lap and session clock). Rejects stale plans from an earlier stint or previous race session
+    /// during the window before the strategy worker clears `published.fuel_plan`.
+    pub fn matches_live(&self, pit_stops: u32, lap: u32, session_time_s: f64) -> bool {
+        self.root_pit_stops == pit_stops
+            && lap >= self.root_lap
+            && session_time_s.is_finite()
+            && session_time_s >= self.at_s - 1.0
+    }
+
     /// Remaining nominal laps from `(current_lap, lap_fraction)`, keeping progress live even if
     /// the root is up to a lap old.
     pub fn live_nominal_laps_remaining(&self, current_lap: u32, lap_fraction: f64) -> f64 {
@@ -417,5 +427,35 @@ mod tests {
             text_l21.contains("59.8 L"),
             "exit fuel must decrement on lap rollover (expected 59.8 L): {text_l21}"
         );
+    }
+
+    #[test]
+    fn matches_live_rejects_stale_stint_lap_and_session_rollbacks() {
+        let orders = DriverStrategyOrders::default();
+        let rem = vec![15_u32; 50];
+        let plan = FuelPlan::build(FuelPlanInput {
+            at_s: 3000.0,
+            root_lap: 30,
+            root_pit_stops: 1,
+            uses_energy: false,
+            tank_capacity: 75.0,
+            push_burn: 2.60,
+            live_level: 39.0,
+            lap_fraction: 0.2,
+            simulated_remaining_laps: &rem,
+            orders: &orders,
+            is_final_stint: true,
+            is_next_stint_final: true,
+            default_margin_laps: 0.5,
+        })
+        .unwrap();
+        assert!(plan.matches_live(1, 30, 3000.0));
+        assert!(plan.matches_live(1, 31, 3095.0));
+        assert!(plan.matches_live(1, 30, 2999.5)); // small clock jitter tolerance
+        assert!(!plan.matches_live(2, 31, 3100.0)); // completed pit stop
+        assert!(!plan.matches_live(0, 30, 3000.0)); // earlier stint / new race
+        assert!(!plan.matches_live(1, 1, 3005.0)); // lap rolled back (new race)
+        assert!(!plan.matches_live(1, 30, 100.0)); // session clock rolled back (new race)
+        assert!(!plan.matches_live(1, 30, f64::NAN));
     }
 }
