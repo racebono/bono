@@ -864,7 +864,7 @@ pub use derived::{LeaveLevel, ToFinish};
 pub(crate) use derived::{call_boxes_now, call_text};
 #[cfg(test)]
 pub(crate) use derived::replay;
-pub(crate) use orders::easy_cant_adjust_strategy;
+pub(crate) use orders::{easy_cant_adjust_strategy, fuel_phases_schema};
 pub use orders::{AdjustStrategyTool, StintOnlyAdjustStrategyTool};
 pub use plan::ScorePlanTool;
 pub use progress::*;

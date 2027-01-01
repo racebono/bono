@@ -2906,14 +2906,32 @@ pub(crate) fn call_boxes_now(call: &str) -> bool {
 }
 
 fn stint_plan_text(plan: &crate::engineer::strategy::StintFuelPlan) -> String {
+    use crate::engineer::strategy::{StintSaveSchedule, orders::PhaseBound};
+    let fmt_pct = |pct: f64| {
+        if pct > 0.05 {
+            format!("-{pct:.1}%")
+        } else {
+            "push".into()
+        }
+    };
     plan.by_stint
         .iter()
-        .map(|(&stint, sched)| {
-            let pct = sched.save_pct_at(1, 1);
-            if pct > 0.05 {
-                format!("stint {stint}: -{pct:.1}%")
-            } else {
-                format!("stint {stint}: push")
+        .map(|(&stint, sched)| match sched {
+            StintSaveSchedule::Constant(pct) => format!("stint {stint}: {}", fmt_pct(*pct)),
+            StintSaveSchedule::Phases(phases) => {
+                let chain = phases
+                    .iter()
+                    .map(|p| {
+                        let base = fmt_pct(p.save_pct);
+                        match p.bound {
+                            Some(PhaseBound::UntilRaceLap(lap)) => format!("{base} until L{lap}"),
+                            Some(PhaseBound::StintLaps(laps)) => format!("{base} for {laps}L"),
+                            None => base,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                format!("stint {stint}: {chain}")
             }
         })
         .collect::<Vec<_>>()
@@ -4737,5 +4755,63 @@ mod tests {
             rival.pit_requested,
             "pre-S/F pit-exit rival with in_pit_lane=1, pit_state='none', stint_start_lap!=lap must keep pit_requested=true"
         );
+    }
+
+    #[test]
+    fn move_text_formats_multi_phase_stint_while_call_text_stays_goal_keyed() {
+        use crate::engineer::strategy::{
+            Move, SaveGoal, SavePhase, StintFuelPlan, StintSaveSchedule, orders::PhaseBound,
+        };
+        let save_then_push = Move::StayOutSave {
+            goal: SaveGoal::CutStopAcrossRace,
+            plan: StintFuelPlan {
+                by_stint: std::collections::BTreeMap::from([(
+                    1,
+                    StintSaveSchedule::phases(vec![
+                        SavePhase {
+                            save_pct: 8.0,
+                            bound: Some(PhaseBound::UntilRaceLap(20)),
+                        },
+                        SavePhase {
+                            save_pct: 0.0,
+                            bound: None,
+                        },
+                    ]),
+                )]),
+                stop_saving_when_banked: true,
+            },
+        };
+        let text1 = move_text(&save_then_push);
+        assert!(
+            text1.contains("stint 1: -8.0% until L20 -> push"),
+            "unexpected move_text: {text1}"
+        );
+        assert_eq!(call_text(&save_then_push), "stay out save: cut a stop");
+
+        let push_then_save = Move::StayOutSave {
+            goal: SaveGoal::CutStopAcrossRace,
+            plan: StintFuelPlan {
+                by_stint: std::collections::BTreeMap::from([(
+                    1,
+                    StintSaveSchedule::phases(vec![
+                        SavePhase {
+                            save_pct: 0.0,
+                            bound: Some(PhaseBound::UntilRaceLap(8)),
+                        },
+                        SavePhase {
+                            save_pct: 6.0,
+                            bound: None,
+                        },
+                    ]),
+                )]),
+                stop_saving_when_banked: true,
+            },
+        };
+        let text2 = move_text(&push_then_save);
+        assert!(
+            text2.contains("stint 1: push until L8 -> -6.0%"),
+            "unexpected move_text: {text2}"
+        );
+        assert_eq!(call_text(&push_then_save), "stay out save: cut a stop");
     }
 }

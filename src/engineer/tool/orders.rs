@@ -6,8 +6,10 @@ use crate::{
     engineer::strategy::{
         Compound,
         orders::{
-            CompoundOrder, DriverStrategyOrders, StintFuelSchedule, StintFuelTarget, StopLapOrder,
+            CompoundOrder, DriverStrategyOrders, FuelPhase, MAX_STINT_FUEL_PHASES, PhaseBound,
+            StintFuelSchedule, StintFuelTarget, StopLapOrder,
         },
+        worker::LiveOrderContext,
     },
     provider::ToolHandler,
 };
@@ -30,10 +32,10 @@ impl AdjustStrategyTool {
 
     pub fn description() -> String {
         "Apply or clear confirmed pilot strategy orders in the strategy engine (adopting Bono's \
-         live fuel-saving plan, per-stint fuel targets, fuel margin in laps, ignoring bodywork \
-         damage pace loss, stop lap constraint, or compound preference). Call only on a clear \
-         pilot directive or confirmation, never on a question or what-if. Pass null for a field \
-         to clear it."
+         live fuel-saving plan, per-stint constant or multi-phase `phases` fuel schedules, fuel \
+         margin in laps, ignoring bodywork damage pace loss, stop lap constraint, or compound \
+         preference). Call only on a clear pilot directive or confirmation, never on a question \
+         or what-if. Pass null for a field to clear it."
             .into()
     }
 
@@ -63,7 +65,8 @@ impl AdjustStrategyTool {
             "mode".into(),
             serde_json::json!({
                 "type": "string",
-                "enum": ["auto", "push", "target_burn", "save_pct", "clear"]
+                "enum": ["auto", "push", "target_burn", "save_pct", "clear"],
+                "description": "Single whole-stint fuel mode (mutually exclusive with phases)."
             }),
         );
         stint_item_props.insert(
@@ -72,6 +75,7 @@ impl AdjustStrategyTool {
                 "type": ["number", "null"]
             }),
         );
+        stint_item_props.insert("phases".into(), fuel_phases_schema(true));
 
         let mut props = serde_json::Map::new();
         props.insert(
@@ -97,14 +101,13 @@ impl AdjustStrategyTool {
                     serde_json::json!("array")
                 },
                 "description": if allow_race_wide {
-                    "Per-stint fuel targets keyed by 1-based stint number (omit stint to target current stint). Pass null to clear all explicit per-stint targets."
+                    "Per-stint fuel schedules keyed by 1-based stint number (omit stint to target current stint). Each item sets either `mode` or multi-phase `phases` (mutually exclusive). Pass null to clear all explicit per-stint targets."
                 } else {
-                    "Current-stint fuel target (applies to this stint only). Use [{\"mode\":\"clear\"}] to clear only the current stint."
+                    "Current-stint fuel schedule (applies to this stint only): set either `mode` or multi-phase `phases`. Use [{\"mode\":\"clear\"}] to clear only the current stint."
                 },
                 "items": {
                     "type": "object",
                     "properties": stint_item_props,
-                    "required": ["mode"],
                     "additionalProperties": false
                 }
             }),
@@ -116,14 +119,14 @@ impl AdjustStrategyTool {
                     "mode": {
                         "type": "string",
                         "enum": ["auto", "push", "target_burn", "save_pct", "clear"],
-                        "description": "auto (optional value = max_save_pct), push, target_burn (value = burn/lap in % VE or L), save_pct (value = % below push 0..100), or clear."
+                        "description": "auto (optional value = max_save_pct), push, target_burn (value = burn/lap in % VE or L), save_pct (value = % below push 0..100), or clear. Mutually exclusive with phases."
                     },
                     "value": {
                         "type": ["number", "null"],
                         "description": "Required for target_burn (> 0) and save_pct (0..100); optional max_save_pct cap for auto."
-                    }
+                    },
+                    "phases": fuel_phases_schema(false)
                 },
-                "required": ["mode"],
                 "additionalProperties": false
             });
             props.insert("final_stint_fuel".into(), fuel_target);
@@ -131,7 +134,7 @@ impl AdjustStrategyTool {
                 "default_fuel".into(),
                 serde_json::json!({
                     "type": ["object", "null"],
-                    "description": "Race-scoped fallback target for stints without an explicit entry; pass null to reset to Auto.",
+                    "description": "Race-scoped fallback schedule for stints without an explicit entry; pass null to reset to Auto. Set either mode or stint-relative phases.",
                     "properties": {
                         "mode": {
                             "type": "string",
@@ -139,9 +142,9 @@ impl AdjustStrategyTool {
                         },
                         "value": {
                             "type": ["number", "null"]
-                        }
+                        },
+                        "phases": fuel_phases_schema(false)
                     },
-                    "required": ["mode"],
                     "additionalProperties": false
                 }),
             );
@@ -211,14 +214,7 @@ impl AdjustStrategyTool {
                 let is_final_stint =
                     crate::engineer::strategy::fuel_tracker::active_stay_plan(orders, fresh_snap)
                         .is_some_and(crate::engineer::strategy::fuel_tracker::plan_reaches_flag);
-                apply_args(
-                    orders,
-                    current_stint,
-                    is_final_stint,
-                    auto_save_adopted,
-                    ctx.live_damage,
-                    args,
-                )?;
+                apply_args(orders, ctx, is_final_stint, auto_save_adopted, args)?;
                 Ok(orders.snapshot_line(current_stint))
             })?;
         Ok(match line {
@@ -334,19 +330,225 @@ struct AdjustArgs {
     compound_preference: Patch<CompoundArg>,
 }
 
+/// Shared JSON schema for multi-phase `phases` arrays in `adjust_strategy` and `score_custom_plan`.
+pub(crate) fn fuel_phases_schema(allow_until_lap: bool) -> Value {
+    let mut item_props = serde_json::Map::new();
+    item_props.insert(
+        "mode".into(),
+        serde_json::json!({
+            "type": "string",
+            "enum": ["push", "save_pct", "target_burn"],
+            "description": "Explicit target for this phase (`auto` is only allowed as a whole-stint mode)."
+        }),
+    );
+    item_props.insert(
+        "value".into(),
+        serde_json::json!({
+            "type": ["number", "null"],
+            "description": "Required for save_pct (0..100) and target_burn (> 0); omit for push."
+        }),
+    );
+    if allow_until_lap {
+        item_props.insert(
+            "until_lap".into(),
+            serde_json::json!({
+                "type": "integer",
+                "minimum": 1,
+                "description": "Exclusive 1-based race lap on which the next phase starts (current stint only; mutually exclusive with laps)."
+            }),
+        );
+    }
+    item_props.insert(
+        "laps".into(),
+        serde_json::json!({
+            "type": "integer",
+            "minimum": 1,
+            "description": "Duration of this phase in laps (required on every non-final phase when until_lap is omitted)."
+        }),
+    );
+    serde_json::json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_STINT_FUEL_PHASES,
+        "description": if allow_until_lap {
+            "Ordered 1..=4 explicit fuel phases within a stint (e.g. save-then-push or push-then-save). Every phase except the last needs `until_lap` (exclusive lap the next phase begins on, current stint only) or `laps` (duration); the last phase takes neither."
+        } else {
+            "Ordered 1..=4 explicit fuel phases within a stint using stint-relative `laps` durations on every phase except the last (which takes no bound)."
+        },
+        "items": {
+            "type": "object",
+            "properties": item_props,
+            "required": ["mode"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// One phase entry deserialized from `phases` in `adjust_strategy` or `score_custom_plan`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FuelPhaseArg {
+    pub mode: PhaseFuelMode,
+    pub value: Option<f64>,
+    pub until_lap: Option<u32>,
+    pub laps: Option<u32>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PhaseFuelMode {
+    Push,
+    TargetBurn,
+    SavePct,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PhaseScope {
+    CurrentStint { current_lap: u32, lap_fraction: f64 },
+    FutureStint,
+    WhatIf,
+}
+
+/// Shared validator/parser for `phases` arrays in `adjust_strategy` and `score_custom_plan`.
+pub(crate) fn parse_fuel_phases(
+    phases: Vec<FuelPhaseArg>,
+    scope: PhaseScope,
+) -> anyhow::Result<StintFuelSchedule> {
+    if phases.is_empty() || phases.len() > MAX_STINT_FUEL_PHASES {
+        bail!("phases must contain between 1 and {MAX_STINT_FUEL_PHASES} entries");
+    }
+    let mut parsed = Vec::with_capacity(phases.len());
+    let mut prev_until: Option<u32> = None;
+    let mut cursor: u32 = match scope {
+        PhaseScope::CurrentStint {
+            current_lap,
+            lap_fraction,
+        } => {
+            let base = current_lap.max(1);
+            if lap_fraction < 0.5 {
+                base
+            } else {
+                base.saturating_add(1)
+            }
+        }
+        PhaseScope::FutureStint | PhaseScope::WhatIf => 1,
+    };
+
+    for (idx, p) in phases.iter().enumerate() {
+        let target = match p.mode {
+            PhaseFuelMode::Push => {
+                if p.value.is_some() {
+                    bail!("push phase must not specify value");
+                }
+                StintFuelTarget::Push
+            }
+            PhaseFuelMode::SavePct => {
+                let pct = p
+                    .value
+                    .ok_or_else(|| anyhow!("save_pct phase requires value in 0..100"))?;
+                if !pct.is_finite() || !(0.0..100.0).contains(&pct) {
+                    bail!("save_pct value must be between 0 and 100");
+                }
+                StintFuelTarget::SavePct(pct)
+            }
+            PhaseFuelMode::TargetBurn => {
+                let burn = p
+                    .value
+                    .ok_or_else(|| anyhow!("target_burn phase requires value > 0"))?;
+                if !burn.is_finite() || burn <= 0.0 {
+                    bail!("target_burn value must be > 0");
+                }
+                StintFuelTarget::TargetBurn(burn)
+            }
+        };
+        let is_last = idx + 1 == phases.len();
+        let bound = if is_last {
+            if p.until_lap.is_some() || p.laps.is_some() {
+                bail!("the final phase must not specify until_lap or laps");
+            }
+            None
+        } else {
+            match (p.until_lap, p.laps) {
+                (Some(_), Some(_)) => {
+                    bail!("specify at most one of until_lap or laps on a phase")
+                }
+                (None, None) => {
+                    bail!("every phase except the last must specify until_lap or laps")
+                }
+                (Some(end), None) => match scope {
+                    PhaseScope::FutureStint => {
+                        bail!(
+                            "until_lap is only allowed on the current stint; use laps for future, final, or default stint phases"
+                        );
+                    }
+                    PhaseScope::CurrentStint { current_lap, .. } => {
+                        if end <= current_lap {
+                            bail!(
+                                "until_lap ({end}) must be greater than current lap ({current_lap})"
+                            );
+                        }
+                        if prev_until.is_some_and(|prev| end <= prev) {
+                            bail!("phase until_lap boundaries must be strictly increasing");
+                        }
+                        prev_until = Some(end);
+                        cursor = end;
+                        Some(PhaseBound::UntilRaceLap(end))
+                    }
+                    PhaseScope::WhatIf => {
+                        if end < 1 {
+                            bail!("until_lap must be >= 1");
+                        }
+                        if prev_until.is_some_and(|prev| end <= prev) {
+                            bail!("phase until_lap boundaries must be strictly increasing");
+                        }
+                        prev_until = Some(end);
+                        Some(PhaseBound::UntilRaceLap(end))
+                    }
+                },
+                (None, Some(dur)) => {
+                    if dur < 1 {
+                        bail!("phase laps must be >= 1");
+                    }
+                    match scope {
+                        PhaseScope::CurrentStint { current_lap, .. } => {
+                            let end = cursor.saturating_add(dur);
+                            if end <= current_lap {
+                                bail!("phase end lap ({end}) must be greater than current lap ({current_lap})");
+                            }
+                            if prev_until.is_some_and(|prev| end <= prev) {
+                                bail!("phase boundaries must be strictly increasing");
+                            }
+                            prev_until = Some(end);
+                            cursor = end;
+                            Some(PhaseBound::UntilRaceLap(end))
+                        }
+                        PhaseScope::FutureStint | PhaseScope::WhatIf => {
+                            Some(PhaseBound::StintLaps(dur))
+                        }
+                    }
+                }
+            }
+        };
+        parsed.push(FuelPhase { target, bound });
+    }
+    StintFuelSchedule::phases(parsed).map_err(|e| anyhow!("{e}"))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StintFuelEntry {
     stint: Option<u32>,
-    mode: FuelMode,
+    mode: Option<FuelMode>,
     value: Option<f64>,
+    phases: Option<Vec<FuelPhaseArg>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FuelTargetArg {
-    mode: FuelMode,
+    mode: Option<FuelMode>,
     value: Option<f64>,
+    phases: Option<Vec<FuelPhaseArg>>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -405,14 +607,34 @@ fn parse_fuel_target(mode: FuelMode, value: Option<f64>) -> anyhow::Result<Optio
     }
 }
 
+fn parse_schedule_arg(
+    mode: Option<FuelMode>,
+    value: Option<f64>,
+    phases: Option<Vec<FuelPhaseArg>>,
+    scope: PhaseScope,
+) -> anyhow::Result<Option<StintFuelSchedule>> {
+    match (mode, phases) {
+        (Some(_), Some(_)) => bail!("specify either mode or phases, not both"),
+        (None, None) => bail!("specify either mode or phases"),
+        (Some(m), None) => Ok(parse_fuel_target(m, value)?.map(StintFuelSchedule::from)),
+        (None, Some(ph)) => {
+            if value.is_some() {
+                bail!("value cannot be used alongside phases");
+            }
+            Ok(Some(parse_fuel_phases(ph, scope)?))
+        }
+    }
+}
+
 fn apply_args(
     orders: &mut DriverStrategyOrders,
-    current_stint: u32,
+    ctx: LiveOrderContext,
     is_final_stint: bool,
     auto_save_adopted: bool,
-    live_damage: (u32, bool),
     args: AdjustArgs,
 ) -> anyhow::Result<()> {
+    let current_stint = ctx.current_stint;
+    let live_damage = ctx.live_damage;
     let bono_started_save = auto_save_adopted && !orders.accept_save_plan;
     if args.clear_all {
         *orders = DriverStrategyOrders::default();
@@ -421,12 +643,13 @@ fn apply_args(
     let default_fuel_set = matches!(
         args.default_fuel,
         Patch::Set(ref arg)
-            if !matches!(arg.mode, FuelMode::Clear)
-                && !(matches!(arg.mode, FuelMode::Auto) && arg.value.is_none())
+            if arg.phases.is_some()
+                || (!matches!(arg.mode, Some(FuelMode::Clear))
+                    && !(matches!(arg.mode, Some(FuelMode::Auto)) && arg.value.is_none()))
     );
     let final_stint_fuel_set = matches!(
         args.final_stint_fuel,
-        Patch::Set(ref arg) if !matches!(arg.mode, FuelMode::Clear)
+        Patch::Set(ref arg) if arg.phases.is_some() || !matches!(arg.mode, Some(FuelMode::Clear))
     );
     match args.stint_fuel {
         Patch::Unchanged => {}
@@ -437,12 +660,20 @@ fn apply_args(
                 if stint < 1 {
                     bail!("stint must be >= 1");
                 }
-                match parse_fuel_target(entry.mode, entry.value)? {
-                    Some(target) => {
+                let scope = if stint == current_stint {
+                    PhaseScope::CurrentStint {
+                        current_lap: ctx.current_lap,
+                        lap_fraction: ctx.lap_fraction,
+                    }
+                } else {
+                    PhaseScope::FutureStint
+                };
+                match parse_schedule_arg(entry.mode, entry.value, entry.phases, scope)? {
+                    Some(schedule) => {
                         if stint == current_stint {
                             current_stint_fuel_set = true;
                         }
-                        orders.stint_fuel.insert(stint, target.into());
+                        orders.stint_fuel.insert(stint, schedule);
                     }
                     None => {
                         if stint == current_stint {
@@ -459,16 +690,16 @@ fn apply_args(
         Patch::Clear => orders.final_stint_fuel = None,
         Patch::Set(arg) => {
             orders.final_stint_fuel =
-                parse_fuel_target(arg.mode, arg.value)?.map(StintFuelSchedule::from);
+                parse_schedule_arg(arg.mode, arg.value, arg.phases, PhaseScope::FutureStint)?;
         }
     }
     match args.default_fuel {
         Patch::Unchanged => {}
         Patch::Clear => orders.default_fuel = StintFuelSchedule::default(),
         Patch::Set(arg) => {
-            orders.default_fuel = parse_fuel_target(arg.mode, arg.value)?
-                .map(StintFuelSchedule::from)
-                .unwrap_or_default();
+            orders.default_fuel =
+                parse_schedule_arg(arg.mode, arg.value, arg.phases, PhaseScope::FutureStint)?
+                    .unwrap_or_default();
         }
     }
     let default_governs_stint = !is_final_stint || orders.final_stint_fuel.is_none();
@@ -1300,7 +1531,14 @@ mod tests {
     fn cancelling_a_save_bono_started_pins_push_on_the_current_stint() {
         let cancel = |mut orders: DriverStrategyOrders, auto_save_adopted: bool, input: Value| {
             let args: AdjustArgs = serde_json::from_value(input).unwrap();
-            apply_args(&mut orders, 1, false, auto_save_adopted, (0, false), args).unwrap();
+            let ctx = LiveOrderContext {
+                current_stint: 1,
+                current_lap: 1,
+                stint_start_lap: 1,
+                lap_fraction: 0.0,
+                live_damage: (0, false),
+            };
+            apply_args(&mut orders, ctx, false, auto_save_adopted, args).unwrap();
             orders
         };
         let off = json!({ "accept_save_plan": false });
@@ -1363,5 +1601,192 @@ mod tests {
             orders.stint_fuel.get(&1),
             Some(&StintFuelSchedule::Constant(StintFuelTarget::SavePct(2.0)))
         );
+    }
+
+    #[test]
+    fn adjust_strategy_accepts_current_stint_phases_on_easy_and_hard_and_anchors_laps() {
+        use crate::engineer::strategy::orders::{FuelPhase, PhaseBound};
+        use crate::engineer::strategy::worker::LiveOrderContext;
+
+        let apply_at = |lap: u32, frac: f64, input: Value| -> anyhow::Result<DriverStrategyOrders> {
+            let args: AdjustArgs = serde_json::from_value(input)?;
+            let mut orders = DriverStrategyOrders::default();
+            let ctx = LiveOrderContext {
+                current_stint: 1,
+                current_lap: lap,
+                stint_start_lap: 1,
+                lap_fraction: frac,
+                live_damage: (0, false),
+            };
+            apply_args(&mut orders, ctx, false, false, args)?;
+            Ok(orders)
+        };
+
+        // Explicit until_lap on current stint is allowed by Easy guard
+        let until_input = json!({
+            "stint_fuel": [{
+                "phases": [
+                    { "mode": "save_pct", "value": 8.0, "until_lap": 20 },
+                    { "mode": "push" }
+                ]
+            }]
+        });
+        assert!(easy_cant_adjust_strategy(&until_input).is_none());
+        let o1 = apply_at(5, 0.2, until_input).unwrap();
+        assert_eq!(
+            o1.stint_fuel.get(&1),
+            Some(&StintFuelSchedule::Phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(8.0),
+                    bound: Some(PhaseBound::UntilRaceLap(20)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ]))
+        );
+
+        // `laps: 3` anchored at lap 5: frac 0.2 -> anchor L5 -> UntilRaceLap(8); frac 0.8 -> anchor L6 -> UntilRaceLap(9)
+        let laps_input = json!({
+            "stint_fuel": [{
+                "phases": [
+                    { "mode": "push", "laps": 3 },
+                    { "mode": "save_pct", "value": 6.0 }
+                ]
+            }]
+        });
+        let o_early = apply_at(5, 0.2, laps_input.clone()).unwrap();
+        assert_eq!(
+            o_early.stint_fuel.get(&1),
+            Some(&StintFuelSchedule::Phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: Some(PhaseBound::UntilRaceLap(8)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(6.0),
+                    bound: None,
+                },
+            ]))
+        );
+        let o_late = apply_at(5, 0.8, laps_input).unwrap();
+        assert_eq!(
+            o_late.stint_fuel.get(&1),
+            Some(&StintFuelSchedule::Phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: Some(PhaseBound::UntilRaceLap(9)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(6.0),
+                    bound: None,
+                },
+            ]))
+        );
+    }
+
+    #[test]
+    fn adjust_strategy_accepts_future_stint_stint_laps_on_hard_and_rejects_until_lap_on_future_stints() {
+        use crate::engineer::strategy::orders::{FuelPhase, PhaseBound};
+        use crate::engineer::strategy::worker::LiveOrderContext;
+
+        let ctx = LiveOrderContext {
+            current_stint: 1,
+            current_lap: 5,
+            stint_start_lap: 1,
+            lap_fraction: 0.2,
+            live_damage: (0, false),
+        };
+        let fut_ok = json!({
+            "stint_fuel": [{
+                "stint": 2,
+                "phases": [
+                    { "mode": "save_pct", "value": 8.0, "laps": 15 },
+                    { "mode": "push" }
+                ]
+            }]
+        });
+        assert!(easy_cant_adjust_strategy(&fut_ok).is_some(), "Easy must reject future stint");
+        let args: AdjustArgs = serde_json::from_value(fut_ok).unwrap();
+        let mut orders = DriverStrategyOrders::default();
+        apply_args(&mut orders, ctx, false, false, args).unwrap();
+        assert_eq!(
+            orders.stint_fuel.get(&2),
+            Some(&StintFuelSchedule::Phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(8.0),
+                    bound: Some(PhaseBound::StintLaps(15)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ]))
+        );
+
+        // `until_lap` rejected on future stint, final_stint_fuel, and default_fuel
+        for bad in [
+            json!({ "stint_fuel": [{ "stint": 2, "phases": [{ "mode": "save_pct", "value": 8.0, "until_lap": 35 }, { "mode": "push" }] }] }),
+            json!({ "final_stint_fuel": { "phases": [{ "mode": "save_pct", "value": 5.0, "until_lap": 40 }, { "mode": "push" }] } }),
+            json!({ "default_fuel": { "phases": [{ "mode": "save_pct", "value": 5.0, "until_lap": 20 }, { "mode": "push" }] } }),
+        ] {
+            let parsed: Result<AdjustArgs, _> = serde_json::from_value(bad.clone());
+            let mut o = DriverStrategyOrders::default();
+            let res = parsed
+                .map_err(|e| anyhow!("{e}"))
+                .and_then(|a| apply_args(&mut o, ctx, false, false, a));
+            assert!(res.is_err(), "future/final/default until_lap must fail: {bad}");
+        }
+    }
+
+    #[test]
+    fn adjust_strategy_rejects_invalid_phases() {
+        use crate::engineer::strategy::worker::LiveOrderContext;
+
+        let ctx = LiveOrderContext {
+            current_stint: 1,
+            current_lap: 10,
+            stint_start_lap: 1,
+            lap_fraction: 0.2,
+            live_damage: (0, false),
+        };
+        for bad in [
+            // auto inside phases
+            json!({ "stint_fuel": [{ "phases": [{ "mode": "auto", "until_lap": 15 }, { "mode": "push" }] }] }),
+            // clear inside phases
+            json!({ "stint_fuel": [{ "phases": [{ "mode": "clear", "until_lap": 15 }, { "mode": "push" }] }] }),
+            // empty phases
+            json!({ "stint_fuel": [{ "phases": [] }] }),
+            // > 4 phases
+            json!({ "stint_fuel": [{ "phases": [
+                { "mode": "push", "until_lap": 12 },
+                { "mode": "save_pct", "value": 4.0, "until_lap": 14 },
+                { "mode": "save_pct", "value": 6.0, "until_lap": 16 },
+                { "mode": "save_pct", "value": 8.0, "until_lap": 18 },
+                { "mode": "push" }
+            ] }] }),
+            // mixing mode + phases
+            json!({ "stint_fuel": [{ "mode": "push", "phases": [{ "mode": "push" }] }] }),
+            // non-monotonic until_lap
+            json!({ "stint_fuel": [{ "phases": [
+                { "mode": "save_pct", "value": 8.0, "until_lap": 20 },
+                { "mode": "save_pct", "value": 4.0, "until_lap": 20 },
+                { "mode": "push" }
+            ] }] }),
+            // already-elapsed until_lap <= current_lap (10)
+            json!({ "stint_fuel": [{ "phases": [{ "mode": "save_pct", "value": 8.0, "until_lap": 10 }, { "mode": "push" }] }] }),
+            // missing bound on non-final phase
+            json!({ "stint_fuel": [{ "phases": [{ "mode": "save_pct", "value": 8.0 }, { "mode": "push" }] }] }),
+            // bound on final phase
+            json!({ "stint_fuel": [{ "phases": [{ "mode": "save_pct", "value": 8.0, "until_lap": 15 }, { "mode": "push", "until_lap": 20 }] }] }),
+        ] {
+            let parsed: Result<AdjustArgs, _> = serde_json::from_value(bad.clone());
+            let mut o = DriverStrategyOrders::default();
+            let res = parsed
+                .map_err(|e| anyhow!("{e}"))
+                .and_then(|a| apply_args(&mut o, ctx, false, false, a));
+            assert!(res.is_err(), "invalid phases must be rejected: {bad}");
+        }
     }
 }
