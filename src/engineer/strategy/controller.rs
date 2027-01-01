@@ -1600,10 +1600,7 @@ impl StrategyController {
                                         &tick.orders,
                                         new_stint,
                                         tick.race.lap.max(1),
-                                        tick.race
-                                            .lap
-                                            .saturating_sub(tick.race.stint_start_lap.max(1))
-                                            .saturating_add(1),
+                                        1,
                                         *goal,
                                     ) && super::fuel_tracker::usable_save_pct(
                                         plan,
@@ -1661,12 +1658,7 @@ impl StrategyController {
                                                 &tick.orders,
                                                 new_stint,
                                                 tick.race.lap.max(1),
-                                                tick.race
-                                                    .lap
-                                                    .saturating_sub(
-                                                        tick.race.stint_start_lap.max(1),
-                                                    )
-                                                    .saturating_add(1),
+                                                1,
                                                 goal,
                                             ) =>
                                         {
@@ -1990,7 +1982,14 @@ impl StrategyController {
                 {
                     return None;
                 }
-                let pct = plan.save_pct_for(1);
+                let lap = tick.race.lap.max(1);
+                let cur = plan.save_pct_at(1, lap, lap);
+                let pct = if cur > 0.1 {
+                    cur
+                } else {
+                    plan.first_saving_phase(1, lap, lap, 1)
+                        .map_or(0.0, |(_, p)| p)
+                };
                 (pct.is_finite() && pct > 0.1).then_some((pct, adv.expected.stops_mean))
             });
             if let Some((pct, adv_stops)) = save_option {

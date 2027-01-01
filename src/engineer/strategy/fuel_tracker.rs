@@ -597,9 +597,9 @@ pub struct FuelSaveTracker {
     /// `BackedOff`, so explicitly re-accepting saving after `AutoBackoff` exits `BackedOff`.
     last_accept_save_plan: bool,
     backed_off_saw_push: bool,
-    /// Last resolved explicit driver-order `(stint, phase_idx, target)` for detecting intra-stint
-    /// phase boundary transitions.
-    last_order_phase: Option<(u32, usize, super::orders::StintFuelTarget)>,
+    /// Last resolved explicit driver-order `(stint, active_schedule, phase_idx)` for detecting
+    /// genuine intra-stint phase boundary transitions on the same schedule.
+    last_order_phase: Option<(u32, super::orders::StintFuelSchedule, usize)>,
     /// Current phase mode of a stateless `ActiveAuto` multi-phase plan (`OpeningPush` vs `Saving`).
     active_auto_phase: Option<AutoPhaseMode>,
     auto_phase_flip_snaps: u32,
@@ -893,10 +893,11 @@ impl FuelSaveTracker {
             .or_else(|| tick.profile.map(|p| p.lap_burn))
             .filter(|b| b.is_finite() && *b > 0.0);
 
-        let prev_order_phase = self.last_order_phase;
-        self.last_order_phase = Some((current_stint, phase_idx, driver_target));
-        if let Some((prev_stint, prev_idx, _)) = prev_order_phase
+        let prev_order_phase = self.last_order_phase.take();
+        self.last_order_phase = Some((current_stint, active_schedule.clone(), phase_idx));
+        if let Some((prev_stint, prev_sched, prev_idx)) = prev_order_phase
             && prev_stint == current_stint
+            && prev_sched == *active_schedule
             && phase_idx > prev_idx
             && active_schedule.is_multi_phase()
         {
@@ -1829,12 +1830,19 @@ impl FuelSaveTracker {
             return;
         };
         let cur_pct = plan.save_pct_at(current_stint, tick.lap, stint_lap);
-        let is_opening_push = cur_pct <= 0.1 && plan.has_any_saving_in(current_stint);
-        let req_save_pct = if is_opening_push {
-            plan.first_saving_phase(current_stint, tick.lap, stint_lap, stint_start_lap)
-                .map_or(max_req_pct, |(_, p)| p)
+        let (is_opening_push, req_save_pct) = if cur_pct <= 0.1 {
+            // Only treat as opening push if there is an actual upcoming saving phase; an expired
+            // save-then-push snapshot (past its until_lap) has no upcoming saving phase and must
+            // wait for the next re-root rather than initiating PushForNow.
+            let Some((_, upcoming_pct)) = plan
+                .first_saving_phase(current_stint, tick.lap, stint_lap, stint_start_lap)
+                .filter(|&(_, p)| p > 0.1)
+            else {
+                return;
+            };
+            (true, upcoming_pct)
         } else {
-            cur_pct
+            (false, cur_pct)
         };
         let phase_hint = if is_opening_push {
             Some(PhaseCueHint::PushForNow)
@@ -8533,5 +8541,85 @@ mod tests {
                 "OpeningPush must not flip to Saving while live_save is None: {ev:?}"
             );
         }
+    }
+
+    #[test]
+    fn expired_save_then_push_advisory_is_not_misclassified_as_push_for_now() {
+        use super::super::orders::PhaseBound;
+        use super::super::{SavePhase, StintSaveSchedule};
+
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+        let save_then_push = StintFuelPlan {
+            by_stint: std::collections::BTreeMap::from([(
+                1,
+                StintSaveSchedule::phases(vec![
+                    SavePhase {
+                        save_pct: 5.5,
+                        bound: Some(PhaseBound::UntilRaceLap(20)),
+                    },
+                    SavePhase {
+                        save_pct: 0.0,
+                        bound: None,
+                    },
+                ]),
+            )]),
+            stop_saving_when_banked: true,
+        };
+        let mut snap = snap_advisory(1900.0, 1, 5.5, 12.0, 2, 0.0, 0.0);
+        snap.plans[0].expected.stops_mean = 2.0;
+        snap.advisory_save.as_mut().unwrap().r#move = Move::StayOutSave {
+            goal: SaveGoal::CutStopAcrossRace,
+            plan: save_then_push,
+        };
+        snap.advisory_save.as_mut().unwrap().expected.stops_mean = 1.0;
+
+        // Tick has advanced to lap 20 (past until_lap = 20) before re-root publishes:
+        // cur_pct == 0.0 and no upcoming saving phase -> must NOT emit PushForNow!
+        let mut tracker = FuelSaveTracker::new();
+        let mut t20 = make_tick(20, 0, AutoFuelSaving::Auto, Some(&snap), &orders, &profile);
+        t20.stint_start_lap = 1;
+        let ev = tracker.tick(&t20);
+        assert!(
+            ev.is_empty(),
+            "expired save-then-push advisory must not initiate PushForNow: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn mid_stint_activation_of_multi_phase_default_or_final_schedule_does_not_emit_spurious_transition()
+    {
+        use super::super::orders::{FuelPhase, PhaseBound, StintFuelSchedule};
+
+        let profile = test_profile();
+        let mut orders = DriverStrategyOrders::default();
+        let mut tracker = FuelSaveTracker::new();
+
+        // Tick 1 on lap 10 under Constant(Auto)
+        let mut t10a = make_tick(10, 0, AutoFuelSaving::Propose, None, &orders, &profile);
+        t10a.stint_start_lap = 1;
+        let _ = tracker.tick(&t10a);
+
+        // Now driver configures default_fuel = [SavePct(6) StintLaps(5), Push] mid-stint at lap 10
+        // (already in phase_idx = 1 > 0, never ran phase 0): must NOT emit PhaseTransition!
+        orders.default_fuel = StintFuelSchedule::phases(vec![
+            FuelPhase {
+                target: StintFuelTarget::SavePct(6.0),
+                bound: Some(PhaseBound::StintLaps(5)),
+            },
+            FuelPhase {
+                target: StintFuelTarget::Push,
+                bound: None,
+            },
+        ])
+        .unwrap();
+        let mut t10b = make_tick(10, 0, AutoFuelSaving::Propose, None, &orders, &profile);
+        t10b.stint_start_lap = 1;
+        let ev = tracker.tick(&t10b);
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e, FuelSaveEvent::PhaseTransition { .. })),
+            "switching to a multi-phase schedule mid-stint must not emit spurious PhaseTransition: {ev:?}"
+        );
     }
 }

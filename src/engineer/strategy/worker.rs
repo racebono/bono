@@ -816,16 +816,14 @@ impl Worker {
             } else if stint_advanced {
                 // On box-before-S/F tracks, `our_pit_stops` rises in the pit box before the new
                 // `stints` row is written, so `live.our_stint_start_lap` still holds the prior
-                // stint's start lap on stint 2 -> 3+. Fall back to `live_lap` until it updates.
-                if live.our_stint_start_lap > 1 && live.our_stint_start_lap != prev_stint_start {
+                // stint's start lap on stint 2 -> 3+. Fall back to `live_lap` until it advances.
+                if live.our_stint_start_lap > prev_stint_start.max(1) {
                     live.our_stint_start_lap
                 } else {
                     live_lap.max(1)
                 }
-            } else if live.our_stint_start_lap > 1 {
-                live.our_stint_start_lap
             } else {
-                prev_stint_start.max(1)
+                prev_stint_start.max(live.our_stint_start_lap).max(1)
             };
             let (orders_mutated, had_ignore_before_stop, damage_cleared, synced_orders) = {
                 let mut state = lock(&self.published.orders);
@@ -3299,6 +3297,45 @@ mod tests {
         assert_eq!(
             worker.our_stint_start_lap, 40,
             "stint 2->3 pre-S/F pit box must not retain stale stint 2 start lap 20"
+        );
+
+        // Second pre-S/F tick (~1 s later, still before S/F): `stint_advanced` is now false,
+        // `live.our_stint_start_lap` is still 20 -> must NOT revert back to 20!
+        let mut st3_tick2 = live("race", 3601.0, false);
+        st3_tick2.our_pit_stops = 2;
+        st3_tick2.our_stint_start_lap = 20;
+        st3_tick2.fit.cars[0].laps_completed = 39;
+        let mut inbox3 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(st3_tick2),
+                wakes: vec![],
+            },
+            &mut inbox3,
+        );
+        worker.step(inbox3);
+        assert_eq!(
+            worker.our_stint_start_lap, 40,
+            "second pre-S/F tick must keep stint 3 start lap 40 instead of reverting to 20"
+        );
+
+        // Post-S/F tick: `stints` row created with start lap 41 -> advances cleanly to 41.
+        let mut st3_post_sf = live("race", 3610.0, false);
+        st3_post_sf.our_pit_stops = 2;
+        st3_post_sf.our_stint_start_lap = 41;
+        st3_post_sf.fit.cars[0].laps_completed = 40;
+        let mut inbox4 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(st3_post_sf),
+                wakes: vec![],
+            },
+            &mut inbox4,
+        );
+        worker.step(inbox4);
+        assert_eq!(
+            worker.our_stint_start_lap, 41,
+            "post-S/F tick must advance stint 3 start lap to 41"
         );
     }
 }

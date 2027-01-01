@@ -1275,7 +1275,7 @@ fn fill(stationary: f64, before: f64, cap: f64, changed: bool, costs: &PitCosts)
         + log_normal(added_obs, Estimate { mean: room, sd })
         - norm_const;
     let log_p_in = log_norm_cdf_diff((room - added_obs) / sd, -added_obs / sd);
-    let log_c2 = (1.0 - FULL_FILL_PRIOR_WEIGHT).ln() - room.max(MIN_FILL_SD_L).ln() + log_p_in;
+    let log_c2 = (1.0 - FULL_FILL_PRIOR_WEIGHT).ln() - room.ln() + log_p_in;
     let log_full = logsumexp2(log_c1, log_c3);
     let log_mix = logsumexp2(log_full, log_c2);
     let p_full_post = (log_full - log_mix).exp().clamp(0.0, 1.0);
@@ -8316,12 +8316,21 @@ mod tests {
             repair_s_per_severity: 10.0,
             min_stop_s: None,
         };
-        // 1. Continuity across room = 0.0 -> 0.002 (no scale mismatch jump)
+        // 1. Continuity across room = 0.0 -> 0.002 both near added_obs ~= 0 (tyre-only stop)
+        // and far in the tail (no scale mismatch or ln(0.65) jump).
+        let t0 = fill(18.5, 75.0, 75.0, true, &costs);
+        let t_eps = fill(18.5, 74.998, 75.0, true, &costs);
+        assert!(
+            (t0.log_likelihood - t_eps.log_likelihood).abs() < 0.05,
+            "room -> 0+ at added_obs ~= 0 must be continuous: room=0 ll={} vs room=0.002 ll={}",
+            t0.log_likelihood,
+            t_eps.log_likelihood
+        );
         let f0 = fill(20.0, 75.0, 75.0, false, &costs);
         let f_eps = fill(20.0, 74.998, 75.0, false, &costs);
         assert!(
             (f0.log_likelihood - f_eps.log_likelihood).abs() < 0.05,
-            "room -> 0+ must be continuous: room=0 ll={} vs room=0.002 ll={}",
+            "room -> 0+ in tail must be continuous: room=0 ll={} vs room=0.002 ll={}",
             f0.log_likelihood,
             f_eps.log_likelihood
         );
