@@ -1283,6 +1283,7 @@ impl Worker {
         .with_fuel_profile(self.fuel_profile.clone())
         .with_auto_save_adopted(self.auto_save_adopted)
         .with_prev_advisory(self.prev_advisory.clone())
+        .with_stint_start_lap(self.our_stint_start_lap)
         .with_orders(self.orders.clone(), self.our_stint);
         // Without a car of ours there are no moves, and nothing to run
         if session.moves().is_empty() {

@@ -115,7 +115,7 @@ fn parse(input: &Value) -> Result<CustomPlan, String> {
             }
             Ok(CustomPlan::WithFuelTarget {
                 plan: Box::new(base),
-                target: StintFuelTarget::SavePct(pct),
+                schedule: StintFuelTarget::SavePct(pct).into(),
             })
         }
         (None, Some(burn)) => {
@@ -124,7 +124,7 @@ fn parse(input: &Value) -> Result<CustomPlan, String> {
             }
             Ok(CustomPlan::WithFuelTarget {
                 plan: Box::new(base),
-                target: StintFuelTarget::TargetBurn(burn),
+                schedule: StintFuelTarget::TargetBurn(burn).into(),
             })
         }
         (None, None) => Ok(base),
@@ -157,14 +157,14 @@ mod tests {
             parse(&json!({"plan": "stay_out", "save_pct": 4.0})),
             Ok(CustomPlan::WithFuelTarget {
                 plan: Box::new(CustomPlan::Move(Move::StayOut)),
-                target: StintFuelTarget::SavePct(4.0),
+                schedule: StintFuelTarget::SavePct(4.0).into(),
             })
         );
         assert_eq!(
             parse(&json!({"plan": "stay_out", "target_burn": 3.3})),
             Ok(CustomPlan::WithFuelTarget {
                 plan: Box::new(CustomPlan::Move(Move::StayOut)),
-                target: StintFuelTarget::TargetBurn(3.3),
+                schedule: StintFuelTarget::TargetBurn(3.3).into(),
             })
         );
         assert!(

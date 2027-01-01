@@ -2852,10 +2852,10 @@ fn custom_plan_label(plan: &CustomPlan) -> String {
         CustomPlan::StopOnLap { lap, service } => {
             format!("stay out to lap {lap}, then box: {}", service_text(service))
         }
-        CustomPlan::WithFuelTarget { plan, target } => format!(
+        CustomPlan::WithFuelTarget { plan, schedule } => format!(
             "{} ({})",
             custom_plan_label(plan),
-            crate::engineer::strategy::orders::target_text(*target)
+            crate::engineer::strategy::orders::schedule_text(schedule)
         ),
     }
 }
