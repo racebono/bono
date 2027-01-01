@@ -841,10 +841,13 @@ impl Worker {
                 // On box-after-S/F tracks, `stints` can open the out-lap row (`live == live_lap`)
                 // a tick before `our_pit_stops` rises; on box-before-S/F tracks, `our_pit_stops`
                 // rises while `live` still holds the prior stint's (or drive-through's) start lap.
-                let row_already_matches_stop =
-                    live.our_stint_start_lap > prev_stint_start.max(prev_live_start).max(1)
+                let joining_in_pit_before_sf = (started || self.live.is_none())
+                    && live.our_in_pit_lane
+                    && live.our_stint_start_lap < live_lap;
+                let row_already_matches_stop = !joining_in_pit_before_sf
+                    && (live.our_stint_start_lap > prev_stint_start.max(prev_live_start).max(1)
                         || (live.our_stint_start_lap == live_lap
-                            && live_lap > prev_stint_start.max(1));
+                            && live_lap > prev_stint_start.max(1)));
                 if row_already_matches_stop {
                     self.stint_start_provisional = false;
                     live.our_stint_start_lap
@@ -3508,6 +3511,31 @@ mod tests {
         assert_eq!(
             worker.our_stint_start_lap, 81,
             "drive-through after reverse-ordered stop must not restart stint 5 start lap to 91"
+        );
+
+        // Mid-race join while inside the pit box pre-S/F: fresh worker sees pit_stops=2, stale
+        // start=20, live_lap=40, in_pit_lane=true -> provisional 40, then finalizes to 41 post-S/F.
+        let published_join = Arc::new(Published::default());
+        let mut join_worker = Worker::new(None, SearchConfig::default(), published_join);
+        let mut j1 = live("race", 3600.0, false);
+        j1.our_pit_stops = 2;
+        j1.our_in_pit_lane = true;
+        j1.our_stint_start_lap = 20;
+        j1.fit.cars[0].laps_completed = 39; // 1-based lap 40
+        let mut jinbox1 = Inbox::default();
+        join_worker.take(
+            WorkerMsg::Live {
+                state: Box::new(j1),
+                wakes: vec![],
+            },
+            &mut jinbox1,
+        );
+        join_worker.step(jinbox1);
+        assert_eq!(join_worker.our_stint_start_lap, 40);
+        step_live(&mut join_worker, 3610.0, 2, 41, 40);
+        assert_eq!(
+            join_worker.our_stint_start_lap, 41,
+            "joining mid-race in pit box pre-S/F must finalize to post-S/F lap 41"
         );
     }
 }
