@@ -273,15 +273,22 @@ pub struct CustomPlanResult {
     pub vs_leader: Option<(Move, LeadDelta)>,
 }
 
+/// Number of trailing lap crossings stored on each [`RaceRow`] so [`lead`] times any pair of
+/// moves at their own common lap rather than truncating to the slowest unrelated move in the root.
+const CROSSING_TAIL: usize = 4;
+
 /// One simulated race's result for one move
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct RaceRow {
     /// Class position, [`DNF_PENALTY_PLACES`] below last when we ran dry: what the ranking reads
     pos: f64,
-    /// Our race time at the race's common lap: the most laps every move that didn't run dry
-    /// completed, so moves are timed over the same distance (see [`common_lap_times`]); what the
-    /// ranking reads (s)
+    /// Fallback race time at the root-wide common lap (see [`common_lap_times`]), used when two
+    /// moves finished at least [`CROSSING_TAIL`] laps apart or on synthetic test rows (s)
     time_s: f64,
+    /// Number of crossings recorded in `our_crossings_s` (`0` on synthetic test rows)
+    crossings_len: u16,
+    /// Last [`CROSSING_TAIL`] race-time crossings, newest first (`[0]` is the final crossing)
+    crossings_tail: [f64; CROSSING_TAIL],
     dry: bool,
     /// We ran out of tyres (`dry` too)
     out_of_tyres: bool,
@@ -1994,9 +2001,16 @@ impl SearchSession {
         } else {
             outcome.class_position
         };
+        let crossings_len = outcome.our_crossings_s.len().min(u16::MAX as usize) as u16;
+        let mut crossings_tail = [0.0; CROSSING_TAIL];
+        for (slot, &crossing) in crossings_tail.iter_mut().zip(outcome.our_crossings_s.iter().rev()) {
+            *slot = crossing;
+        }
         RaceRow {
             pos: pos as f64,
             time_s,
+            crossings_len,
+            crossings_tail,
             dry,
             out_of_tyres: outcome.ran_out_of_tyres,
             place: outcome.class_position as f64,
@@ -2188,12 +2202,46 @@ fn p_dry(rows: &[RaceRow]) -> f64 {
     rows.iter().filter(|row| row.dry).count() as f64 / rows.len() as f64
 }
 
+/// `x`'s time lead over `y` in one race (positive: `x` is faster) at the last lap both completed,
+/// as [`common_lap_times`] would time just the two of them. Falls back to the root-wide `time_s`
+/// when that lap is more than [`CROSSING_TAIL`] crossings back, or on synthetic test rows
+fn pairwise_time_diff(x: &RaceRow, y: &RaceRow) -> f64 {
+    let root_wide = y.time_s - x.time_s;
+    if x.crossings_len == 0 || y.crossings_len == 0 {
+        return root_wide;
+    }
+    if x.dry && !y.dry {
+        return -pairwise_time_diff(y, x);
+    }
+    let only_y_dry = y.dry && !x.dry;
+    let common = if only_y_dry {
+        x.crossings_len
+    } else {
+        x.crossings_len.min(y.crossings_len)
+    };
+    let at = |row: &RaceRow| {
+        let back = row.crossings_len.checked_sub(common)?;
+        row.crossings_tail.get(usize::from(back)).copied()
+    };
+    let gap = match (at(x), at(y)) {
+        (Some(x_s), Some(y_s)) => y_s - x_s,
+        // `y` ran dry before the common lap, so only the penalty counts
+        (Some(_), None) if y.crossings_len < common => 0.0,
+        _ => return root_wide,
+    };
+    if only_y_dry {
+        gap.max(0.0) + DRY_PENALTY_S
+    } else {
+        gap
+    }
+}
+
 /// `a`'s paired lead over `b` (positive: `a` does better) over the races `keep` picks by `a`'s
 /// row: the mean of the per-race differences and its standard error, infinite under two races
 fn lead(a: &[RaceRow], b: &[RaceRow], keep: impl Fn(&RaceRow) -> bool) -> LeadDelta {
     let pairs = a.iter().zip(b).filter(|(x, _)| keep(x));
     let diffs = pairs
-        .map(|(x, y)| (y.pos - x.pos, y.time_s - x.time_s))
+        .map(|(x, y)| (y.pos - x.pos, pairwise_time_diff(x, y)))
         .collect::<Vec<_>>();
     let n = diffs.len() as f64;
     let stats = |pick: fn(&(f64, f64)) -> f64| {
@@ -3225,6 +3273,51 @@ mod tests {
         };
         let (a, b) = (rows(1199.7), rows(1200.3));
         assert_eq!(rank(&moves, &[&b, &a], &[None, None], &config), [1, 0]);
+    }
+
+    #[test]
+    fn pairwise_common_lap_ignores_unrelated_slow_move_finishing_a_lap_down() {
+        // StayOutSave finishes 4 laps at 1299s. StayOut is 8s faster up to lap 3 (1192s vs 1200s)
+        // but takes a last-lap splash stop and finishes lap 4 at 1327s (+28s behind StayOutSave).
+        // An unrelated BoxNow finishes a lap down (3 crossings, 1245s). Root-wide common_lap_times
+        // truncates all three to lap 3 (crediting StayOut with +8s), whereas pairwise timing in
+        // `lead` compares StayOutSave and StayOut at their own common lap 4 (+28s for StayOutSave).
+        let save = outcome(&[1000.0, 1100.0, 1200.0, 1299.0], false);
+        let stay = outcome(&[1000.0, 1096.0, 1192.0, 1327.0], false);
+        let box_now = outcome(&[1000.0, 1145.0, 1245.0], false);
+        let dry_move = outcome(&[1000.0, 1090.0], true);
+        let outcomes = [save, stay, box_now, dry_move];
+        let times = common_lap_times(&outcomes);
+        let sess = session(alone(20, 4), calibration(1.0), dry_forecast());
+        let rows: Vec<RaceRow> = outcomes
+            .iter()
+            .zip(times)
+            .map(|(o, t)| sess.row_of(o, t))
+            .collect();
+        let save_rows = [rows[0], rows[0]];
+        let stay_rows = [rows[1], rows[1]];
+        let dry_rows = [rows[3], rows[3]];
+
+        let save_vs_stay = lead(&save_rows, &stay_rows, |_| true);
+        assert!(
+            (save_vs_stay.time_s_mean - 28.0).abs() < 1e-9,
+            "expected StayOutSave to lead StayOut by +28s at lap 4, got {save_vs_stay:?}"
+        );
+        let stay_vs_save = lead(&stay_rows, &save_rows, |_| true);
+        assert!(
+            (stay_vs_save.time_s_mean + 28.0).abs() < 1e-9,
+            "pairwise time diff must be antisymmetric, got {stay_vs_save:?}"
+        );
+        let save_vs_dry = lead(&save_rows, &dry_rows, |_| true);
+        assert!(
+            (save_vs_dry.time_s_mean - DRY_PENALTY_S).abs() < 1e-9,
+            "expected dry move penalty +{DRY_PENALTY_S}s, got {save_vs_dry:?}"
+        );
+        let dry_vs_save = lead(&dry_rows, &save_rows, |_| true);
+        assert!(
+            (dry_vs_save.time_s_mean + DRY_PENALTY_S).abs() < 1e-9,
+            "dry move penalty must be antisymmetric, got {dry_vs_save:?}"
+        );
     }
 
     #[test]
