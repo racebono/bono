@@ -838,20 +838,34 @@ impl Worker {
                 self.stint_start_provisional = false;
                 1
             } else if stint_advanced {
-                // On box-before-S/F tracks, `our_pit_stops` rises in the pit box before the new
-                // `stints` row is written, so `live.our_stint_start_lap` still holds the prior
-                // stint's (or an earlier drive-through's) start lap. Fall back to `live_lap` and
-                // mark provisional until the new post-S/F row arrives.
-                if live.our_stint_start_lap > prev_stint_start.max(prev_live_start).max(1) {
+                // On box-after-S/F tracks, `stints` can open the out-lap row (`live == live_lap`)
+                // a tick before `our_pit_stops` rises; on box-before-S/F tracks, `our_pit_stops`
+                // rises while `live` still holds the prior stint's (or drive-through's) start lap.
+                let row_already_matches_stop =
+                    live.our_stint_start_lap > prev_stint_start.max(prev_live_start).max(1)
+                        || (live.our_stint_start_lap == live_lap
+                            && live_lap > prev_stint_start.max(1));
+                if row_already_matches_stop {
                     self.stint_start_provisional = false;
                     live.our_stint_start_lap
                 } else {
                     self.stint_start_provisional = true;
                     live_lap.max(1)
                 }
-            } else if self.stint_start_provisional && live.our_stint_start_lap > prev_stint_start {
-                self.stint_start_provisional = false;
-                live.our_stint_start_lap
+            } else if self.stint_start_provisional {
+                if live.our_stint_start_lap > prev_stint_start
+                    && live.our_stint_start_lap <= prev_stint_start.saturating_add(1)
+                {
+                    self.stint_start_provisional = false;
+                    live.our_stint_start_lap
+                } else {
+                    if (live.our_stint_start_lap == prev_stint_start && prev_stint_start > 1)
+                        || live_lap > prev_stint_start.saturating_add(1)
+                    {
+                        self.stint_start_provisional = false;
+                    }
+                    prev_stint_start.max(1)
+                }
             } else {
                 // Non-provisional tick within the same stint (`our_pit_stops` unchanged): ignore
                 // any `stints.start_lap` bump caused by a drive-through penalty.
@@ -3453,6 +3467,47 @@ mod tests {
         assert_eq!(
             worker.our_stint_start_lap, 41,
             "post-S/F tick must finalize stint 3 start lap to 41"
+        );
+
+        // Box-after-S/F normal ordering: S/F opens stint row 61 on tick before pit_stops rises to
+        // 3, then pit_stops rises on lap 61, then a later drive-through on lap 70 opens row 71.
+        // `stint_start_provisional` must NOT stick true, so stint 4 must stay at 61!
+        let step_live = |w: &mut Worker, t: f64, stops: u32, start_lap: u32, completed: i64| {
+            let mut l = live("race", t, false);
+            l.our_pit_stops = stops;
+            l.our_stint_start_lap = start_lap;
+            l.fit.cars[0].laps_completed = completed;
+            let mut inbox = Inbox::default();
+            w.take(
+                WorkerMsg::Live {
+                    state: Box::new(l),
+                    wakes: vec![],
+                },
+                &mut inbox,
+            );
+            w.step(inbox);
+        };
+        step_live(&mut worker, 5400.0, 2, 61, 60); // crossed S/F in pit lane on lap 61 before box
+        assert_eq!(worker.our_stint_start_lap, 41);
+        step_live(&mut worker, 5410.0, 3, 61, 60); // pit_stops rises in box on lap 61
+        assert_eq!(worker.our_stint, 4);
+        assert_eq!(worker.our_stint_start_lap, 61);
+        step_live(&mut worker, 6300.0, 3, 71, 70); // drive-through on lap 70 opens row 71
+        assert_eq!(
+            worker.our_stint_start_lap, 61,
+            "drive-through after box-after-S/F stop must not restart stint 4 start lap to 71"
+        );
+
+        // Reverse ordering: pit_stops rises on lap 81 before stints flushes row 81, then row 81
+        // arrives, then a drive-through opens row 91 -> must stay 81!
+        step_live(&mut worker, 7200.0, 4, 71, 80); // pit_stops rises on lap 81 while live still 71
+        assert_eq!(worker.our_stint_start_lap, 81);
+        step_live(&mut worker, 7205.0, 4, 81, 80); // stints flushes row 81 -> clears provisional
+        assert_eq!(worker.our_stint_start_lap, 81);
+        step_live(&mut worker, 8100.0, 4, 91, 90); // drive-through opens row 91 -> must stay 81
+        assert_eq!(
+            worker.our_stint_start_lap, 81,
+            "drive-through after reverse-ordered stop must not restart stint 5 start lap to 91"
         );
     }
 }
