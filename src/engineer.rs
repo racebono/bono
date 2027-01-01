@@ -2471,7 +2471,10 @@ impl Engineer {
         let (wetness_step, rain_level) = weather
             .as_ref()
             .map_or((0, 0), |w| (w.state.step, w.state.level));
-        let strategy_snap = tool.strategy();
+        // Neither may be from before a restart, which the strategy worker may not have seen yet.
+        let strategy_snap = tool
+            .strategy()
+            .filter(|s| s.at_s <= race.session_time_s + 1.0);
         let fuel_plan = tool
             .fuel_plan()
             .filter(|p| p.matches_live(race.pit_stops, race.lap, race.session_time_s));

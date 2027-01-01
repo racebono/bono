@@ -651,15 +651,19 @@ impl Worker {
         }
     }
 
-    /// One step on the messages drained: a new session starts afresh; the pit menu and the new
-    /// tyres left are read when they may have changed (see [`Worker::read_pit`]); new rows refit
+    /// One step on the messages drained: a new or restarted session starts afresh; the pit menu and
+    /// the new tyres left are read when they may have changed (see [`Worker::read_pit`]); new rows refit
     /// the calibration (rivals' laps at most every [`REFIT_EVERY`]), as do our damage and new
     /// compounds; rivals' pit-state changes are read on the search before it re-roots; a wake-up
     /// re-roots it, as does a live state while there's no search, or a read that changed what our
     /// stops can fit; then the queries are answered and the search refined by a batch
     fn step(&mut self, mut inbox: Inbox) {
         let started = (inbox.live.as_ref()).is_some_and(|live| {
-            (self.live.as_ref()).is_none_or(|old| old.fit.session != live.fit.session)
+            (self.live.as_ref()).is_none_or(|old| {
+                // A restarted race keeps its session, but its clock goes back (the recorder starts
+                // a new epoch past the same 1 s)
+                old.fit.session != live.fit.session || live.at_s < old.at_s - 1.0
+            })
         });
         if started {
             if self.live.is_some() {
@@ -2525,6 +2529,35 @@ mod tests {
         worker.take(WorkerMsg::OrdersChanged, &mut inbox_next);
         worker.step(inbox_next);
         assert!(lock(&published.orders).orders.is_default());
+    }
+
+    #[test]
+    fn a_restarted_race_starts_without_the_old_orders_and_stint() {
+        use super::super::orders::DriverStrategyOrders;
+
+        let published = Arc::new(Published::default());
+        let mut worker = Worker::new(None, config(16), published.clone());
+        let mut step = |at_s: f64, our_pit_stops: u32| {
+            let state = Box::new(LiveState {
+                our_pit_stops,
+                ..live("race", at_s, false)
+            });
+            let mut inbox = Inbox::default();
+            let wakes = Vec::new();
+            worker.take(WorkerMsg::Live { state, wakes }, &mut inbox);
+            worker.step(inbox);
+            let state = lock(&published.orders);
+            (state.orders.accept_save_plan, state.current_stint)
+        };
+        step(900.0, 1);
+        lock(&published.orders).orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        // The clock may step back a little in the same race.
+        assert_eq!(step(899.5, 1), (true, 2));
+        // The same session with its clock further back is the race restarted.
+        assert_eq!(step(5.0, 0), (false, 1));
     }
 
     #[test]

@@ -5859,6 +5859,29 @@ mod tests {
             "epoch change while ActiveAuto must emit SetAutoSaveAdopted(false), got {ev_restart:?}"
         );
         assert!(!ctrl.fuel_save_active());
+
+        // Until the worker starts afresh, the old race's acceptance is still there: clearing it
+        // isn't the pilot cancelling.
+        let adopted = ControllerEvent::SetAutoSaveAdopted(true);
+        let mut t_stale = t_restart.clone();
+        t_stale.race.session_time_s += 1.0;
+        t_stale.orders.accept_save_plan = true;
+        let _ = ctrl.tick(&t_stale);
+        for lap in 1..=3_u32 {
+            let mut t = base_tick(lap + 1);
+            t.epoch = 2;
+            t.last_lap_feedback = Some(super::super::fuel_tracker::LapFeedback {
+                lap,
+                clean_green: true,
+                actual_burn: Some(3.5),
+                obs: Default::default(),
+            });
+            let _ = ctrl.tick(&t);
+        }
+        let mut t_new = t4.clone();
+        t_new.epoch = 2;
+        let ev_new = ctrl.tick(&t_new);
+        assert!(ev_new.contains(&adopted), "{ev_new:?}");
     }
 
     #[test]
@@ -8792,6 +8815,7 @@ mod tests {
         let mut ctrl_cancelled = StrategyController::new(ProactiveThresholds::default());
         let mut accepted = base_tick(1);
         accepted.orders.accept_save_plan = true;
+        accepted.strategy = t3.strategy.clone();
         let _ = ctrl_cancelled.tick(&accepted);
         let _ = ctrl_cancelled.tick(&base_tick(2));
         let ev = ctrl_cancelled.tick(&t3);
@@ -10041,6 +10065,9 @@ mod tests {
         let mut splash_exit = exit.clone();
         splash_exit.strategy.as_mut().unwrap().advisory_save =
             Some(make_adv(SaveGoal::SkipFinalSplash, 4.1, 0.0));
+        let mut before_stop = exit.strategy.clone().unwrap();
+        before_stop.at_s = 2800.0;
+        before_stop.root_pit_stops = 0;
         for (with_save, tracker_ticks_first) in [
             (non_final_exit(12.0, 2, 5.0), true),
             (non_final_exit(12.0, 2, 5.0), false),
@@ -10050,6 +10077,7 @@ mod tests {
             let mut ctrl_cancel = StrategyController::new(ProactiveThresholds::default());
             let mut racing = base_tick(29);
             racing.orders.accept_save_plan = true;
+            racing.strategy = Some(before_stop.clone());
             let _ = ctrl_cancel.tick(&racing);
             ctrl_cancel.clean_green_laps_completed = 20;
             let _ = ctrl_cancel.tick(&pit_in);
@@ -10066,6 +10094,7 @@ mod tests {
         let mut ctrl_stale = StrategyController::new(ProactiveThresholds::default());
         let mut racing = base_tick(28);
         racing.orders.accept_save_plan = true;
+        racing.strategy = Some(before_stop);
         let _ = ctrl_stale.tick(&racing);
         ctrl_stale.clean_green_laps_completed = 20;
         let _ = ctrl_stale.tick(&base_tick(29));

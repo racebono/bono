@@ -773,7 +773,10 @@ impl FuelSaveTracker {
         }
 
         let prev_accept_save_plan = self.last_accept_save_plan;
-        self.last_accept_save_plan = tick.orders.accept_save_plan;
+        // A new race may start with the old one's acceptance until the worker clears it with the
+        // old snapshot, so one counts only once there's a snapshot to act on.
+        self.last_accept_save_plan = tick.orders.accept_save_plan
+            && (prev_accept_save_plan || tick.strategy.is_some());
 
         let is_final_stint = active_stay_plan(tick.orders, tick.strategy)
             .is_some_and(plan_reaches_flag);
