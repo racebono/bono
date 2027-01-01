@@ -291,6 +291,17 @@ impl Handle {
         *lock(&self.published.strategy) = Some(snap);
     }
 
+    /// Returns the currently active driver strategy orders alongside our 1-based stint number
+    /// and drive-through-safe 1-based stint start lap.
+    pub fn orders_with_stint_start(&self) -> (DriverStrategyOrders, u32, u32) {
+        let state = lock(&self.published.orders);
+        (
+            state.orders.clone(),
+            state.current_stint,
+            state.stint_start_lap,
+        )
+    }
+
     /// Returns the currently active driver strategy orders alongside our 1-based stint number.
     pub fn orders_with_stint(&self) -> (DriverStrategyOrders, u32) {
         let state = lock(&self.published.orders);
@@ -476,6 +487,13 @@ struct Worker {
     our_stint: u32,
     /// 1-based race lap on which our current stint started
     our_stint_start_lap: u32,
+    /// True after `stint_advanced` fell back to `live_lap` while waiting for the new `stints` row
+    /// after S/F; cleared once that row arrives so a later drive-through cannot advance the start.
+    stint_start_provisional: bool,
+    /// Last raw `live.our_stint_start_lap` observed from `stints`, so a real pit stop after an
+    /// earlier drive-through does not mistake the drive-through's `stints.start_lap` for the new
+    /// stint's start lap.
+    last_live_stint_start: u32,
     /// Latest per-lap lift-and-coast physics profile from the derived thread
     fuel_profile: Option<FuelSaveProfile>,
     /// True once engine-initiated (`Auto`) saving has been adopted into `plans`
@@ -516,6 +534,8 @@ impl Worker {
             orders: DriverStrategyOrders::default(),
             our_stint: 1,
             our_stint_start_lap: 1,
+            stint_start_provisional: false,
+            last_live_stint_start: 1,
             fuel_profile: None,
             auto_save_adopted: false,
             prev_advisory: None,
@@ -732,6 +752,8 @@ impl Worker {
             self.orders = DriverStrategyOrders::default();
             self.our_stint = 1;
             self.our_stint_start_lap = 1;
+            self.stint_start_provisional = false;
+            self.last_live_stint_start = 1;
             self.fuel_profile = None;
             self.auto_save_adopted = false;
             self.prev_advisory = None;
@@ -811,20 +833,31 @@ impl Worker {
                 .map_or((0, false), |d| (d.body_severity, d.parts_detached));
             let stint_advanced = next_stint > self.our_stint;
             let prev_stint_start = self.our_stint_start_lap;
+            let prev_live_start = self.last_live_stint_start;
             let next_stint_start_lap = if next_stint == 1 {
+                self.stint_start_provisional = false;
                 1
             } else if stint_advanced {
                 // On box-before-S/F tracks, `our_pit_stops` rises in the pit box before the new
                 // `stints` row is written, so `live.our_stint_start_lap` still holds the prior
-                // stint's start lap on stint 2 -> 3+. Fall back to `live_lap` until it advances.
-                if live.our_stint_start_lap > prev_stint_start.max(1) {
+                // stint's (or an earlier drive-through's) start lap. Fall back to `live_lap` and
+                // mark provisional until the new post-S/F row arrives.
+                if live.our_stint_start_lap > prev_stint_start.max(prev_live_start).max(1) {
+                    self.stint_start_provisional = false;
                     live.our_stint_start_lap
                 } else {
+                    self.stint_start_provisional = true;
                     live_lap.max(1)
                 }
+            } else if self.stint_start_provisional && live.our_stint_start_lap > prev_stint_start {
+                self.stint_start_provisional = false;
+                live.our_stint_start_lap
             } else {
-                prev_stint_start.max(live.our_stint_start_lap).max(1)
+                // Non-provisional tick within the same stint (`our_pit_stops` unchanged): ignore
+                // any `stints.start_lap` bump caused by a drive-through penalty.
+                prev_stint_start.max(1)
             };
+            self.last_live_stint_start = live.our_stint_start_lap.max(1);
             let (orders_mutated, had_ignore_before_stop, damage_cleared, synced_orders) = {
                 let mut state = lock(&self.published.orders);
                 let mut mutated = false;
@@ -3336,6 +3369,90 @@ mod tests {
         assert_eq!(
             worker.our_stint_start_lap, 41,
             "post-S/F tick must advance stint 3 start lap to 41"
+        );
+    }
+
+    #[test]
+    fn drive_through_in_stint_2_does_not_restart_stint_start_lap_or_poison_stint_3() {
+        let published = Arc::new(Published::default());
+        let mut worker = Worker::new(None, SearchConfig::default(), published.clone());
+
+        // Stint 2 started on lap 20.
+        let mut st2 = live("race", 2000.0, false);
+        st2.our_pit_stops = 1;
+        st2.our_stint_start_lap = 20;
+        st2.fit.cars[0].laps_completed = 24;
+        let mut inbox1 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(st2),
+                wakes: vec![],
+            },
+            &mut inbox1,
+        );
+        worker.step(inbox1);
+        assert_eq!(worker.our_stint, 2);
+        assert_eq!(worker.our_stint_start_lap, 20);
+
+        // Drive-through on lap 25: `stints` opens a new row with start_lap = 26, but
+        // `our_pit_stops` stays 1 -> our_stint_start_lap must stay 20!
+        let mut dt = live("race", 2600.0, false);
+        dt.our_pit_stops = 1;
+        dt.our_stint_start_lap = 26;
+        dt.fit.cars[0].laps_completed = 25;
+        let mut inbox2 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(dt),
+                wakes: vec![],
+            },
+            &mut inbox2,
+        );
+        worker.step(inbox2);
+        assert_eq!(worker.our_stint, 2);
+        assert_eq!(
+            worker.our_stint_start_lap, 20,
+            "drive-through in stint 2 must not restart stint_start_lap to 26"
+        );
+
+        // Later real pit stop on lap 40 (pre-S/F): `live.our_stint_start_lap` is still 26 from
+        // the earlier drive-through. Must fall back to 40, NOT adopt stale 26!
+        let mut st3_pre = live("race", 3600.0, false);
+        st3_pre.our_pit_stops = 2;
+        st3_pre.our_stint_start_lap = 26;
+        st3_pre.fit.cars[0].laps_completed = 39; // 1-based lap 40
+        let mut inbox3 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(st3_pre),
+                wakes: vec![],
+            },
+            &mut inbox3,
+        );
+        worker.step(inbox3);
+        assert_eq!(worker.our_stint, 3);
+        assert_eq!(
+            worker.our_stint_start_lap, 40,
+            "real pit stop after an earlier drive-through must fall back to lap 40, not stale 26"
+        );
+
+        // Post-S/F on lap 41 -> advances cleanly to 41.
+        let mut st3_post = live("race", 3610.0, false);
+        st3_post.our_pit_stops = 2;
+        st3_post.our_stint_start_lap = 41;
+        st3_post.fit.cars[0].laps_completed = 40;
+        let mut inbox4 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(st3_post),
+                wakes: vec![],
+            },
+            &mut inbox4,
+        );
+        worker.step(inbox4);
+        assert_eq!(
+            worker.our_stint_start_lap, 41,
+            "post-S/F tick must finalize stint 3 start lap to 41"
         );
     }
 }

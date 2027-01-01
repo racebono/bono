@@ -367,6 +367,13 @@ impl Engineer {
             .map_or_else(DriverStrategyOrders::default, worker::Handle::orders)
     }
 
+    pub fn orders_with_stint_start(&self) -> (DriverStrategyOrders, u32, u32) {
+        self.inner.shared.strategy.as_ref().map_or_else(
+            || (DriverStrategyOrders::default(), 1, 1),
+            worker::Handle::orders_with_stint_start,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn set_strategy_and_stint_for_test(&self, stint: u32, snap: StrategySnapshot) {
         if let Some(strategy) = &self.inner.shared.strategy {
