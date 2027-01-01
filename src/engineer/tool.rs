@@ -390,6 +390,18 @@ impl Engineer {
             .is_some_and(worker::Handle::auto_save_adopted)
     }
 
+    /// Clears auto-save adoption and the pilot's acceptance after Bono called off the running save.
+    /// Brief mutex lock + non-blocking channel send.
+    pub fn call_off_save(&self) {
+        if let Some(strategy) = &self.inner.shared.strategy {
+            let _ = strategy.modify_orders(|orders, _, _| {
+                orders.accept_save_plan = false;
+                Ok(())
+            });
+            strategy.send(worker::WorkerMsg::SetAutoSaveAdopted(false));
+        }
+    }
+
     /// Auto-backs off an unheeded engine-initiated (`Auto`) saving stint to `StintFuelTarget::Push`
     /// and clears auto-save adoption. Brief mutex lock + non-blocking channel send.
     pub fn backoff_stint_to_push(&self, stint: u32) {

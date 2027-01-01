@@ -36,7 +36,7 @@ pub struct DriverStrategyOrders {
     pub compound_preference: Option<CompoundOrder>,
     /// Race-scoped confirmation adopting Bono's live fuel-saving plan across stints without
     /// pinning a fixed percentage. Explicit per-stint `Push`/`SavePct`/`TargetBurn` orders still
-    /// take precedence. Persists across `on_pit_stop_finished`.
+    /// take precedence. Persists across `on_pit_stop_finished`; ends when Bono calls off the save.
     #[serde(default)]
     pub accept_save_plan: bool,
 }

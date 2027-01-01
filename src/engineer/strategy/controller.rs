@@ -607,6 +607,9 @@ pub enum ControllerEvent {
     /// Syncs whether engine-initiated (`Auto`) fuel saving is adopted into `SearchSession`'s
     /// active `plans[0]`.
     SetAutoSaveAdopted(bool),
+    /// Bono called off the running save: clears auto-save adoption and the pilot's acceptance, so
+    /// every plan goes back to pushing.
+    CallOffSave,
     /// Auto-backs off an unheeded engine-initiated (`Auto`) save stint to `StintFuelTarget::Push`
     /// and clears auto-save adoption.
     BackoffStintToPush { stint: u32 },
@@ -2160,7 +2163,7 @@ impl StrategyController {
                     clear_adoption,
                 } => {
                     if clear_adoption {
-                        events.push(ControllerEvent::SetAutoSaveAdopted(false));
+                        events.push(ControllerEvent::CallOffSave);
                     }
                     if speak_fuel {
                         events.push(ControllerEvent::Speak(
@@ -5746,7 +5749,7 @@ mod tests {
     }
 
     #[test]
-    fn epoch_restart_while_active_auto_emits_clear_adoption() {
+    fn epoch_restart_or_abort_while_active_auto_clears_adoption() {
         use super::super::{Move, SaveGoal, StintFuelPlan};
         use crate::config::AutoFuelSaving;
         use crate::engineer::tool::derived::fuel_save::{CurvePoint, FuelSaveProfile};
@@ -5771,6 +5774,7 @@ mod tests {
             wot_burn_rate: 0.05,
         };
         let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let mut ctrl_abort = StrategyController::new(ProactiveThresholds::default());
         for lap in 1..=3_u32 {
             let mut t = base_tick(lap);
             t.auto_fuel_saving = AutoFuelSaving::Auto;
@@ -5783,6 +5787,7 @@ mod tests {
                 obs: Default::default(),
             });
             let _ = ctrl.tick(&t);
+            let _ = ctrl_abort.tick(&t);
         }
         // Advisory save leads for 2 restarts with +14 s gain -> adopts ActiveAuto.
         let mut t4 = base_tick(4);
@@ -5829,6 +5834,19 @@ mod tests {
             "expected ActiveAuto adoption, got {ev4:?}"
         );
         assert!(ctrl.fuel_save_active());
+
+        // The car can't save that much after all: the save is called off.
+        let _ = ctrl_abort.tick(&t4);
+        let mut t5 = t4.clone();
+        t5.race.lap = 5;
+        t5.fuel_profile.as_mut().unwrap().s_max = 1.0;
+        let snap = t5.strategy.as_mut().unwrap();
+        snap.at_s = 500.0;
+        let save = snap.advisory_save.take().unwrap();
+        snap.plans.insert(0, save);
+        let ev5 = ctrl_abort.tick(&t5);
+        assert!(ev5.contains(&ControllerEvent::CallOffSave), "{ev5:?}");
+        assert!(!ctrl_abort.fuel_save_active());
 
         // Race restarts with a new ClockRollback epoch (same SessionId): controller must emit
         // SetAutoSaveAdopted(false) so strategy::worker does not stay adopted in the new race!

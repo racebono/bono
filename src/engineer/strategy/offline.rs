@@ -3295,6 +3295,7 @@ fn benchmark_pr1_controller_recordings() {
                         summary.events_log.push(format!("L{current_lap}: CANCEL"));
                     }
                     ControllerEvent::SetAutoSaveAdopted(_)
+                    | ControllerEvent::CallOffSave
                     | ControllerEvent::BackoffStintToPush { .. } => {}
                 }
             }
@@ -4267,6 +4268,10 @@ fn benchmark_pr2_fuel_saving_recordings() {
                                 );
                             }
                         }
+                    }
+                    ControllerEvent::CallOffSave => {
+                        orders.accept_save_plan = false;
+                        auto_save_adopted = false;
                     }
                     ControllerEvent::BackoffStintToPush { stint } => {
                         orders.stint_fuel.insert(stint, StintFuelTarget::Push);

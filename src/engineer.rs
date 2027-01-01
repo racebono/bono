@@ -2621,6 +2621,10 @@ impl Engineer {
                     tool.set_auto_save_adopted(*adopted);
                     continue;
                 }
+                ControllerEvent::CallOffSave => {
+                    tool.call_off_save();
+                    continue;
+                }
                 ControllerEvent::BackoffStintToPush { stint } => {
                     tool.backoff_stint_to_push(*stint);
                     continue;
@@ -2879,6 +2883,7 @@ impl Engineer {
                         render(speech, None, call_id).await;
                     }
                     ControllerEvent::SetAutoSaveAdopted(_)
+                    | ControllerEvent::CallOffSave
                     | ControllerEvent::BackoffStintToPush { .. } => {}
                 }
             });

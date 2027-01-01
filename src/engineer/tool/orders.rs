@@ -780,6 +780,16 @@ mod tests {
         assert!(orders.accept_save_plan);
         assert_eq!(orders.resolve_stint_target(1, false), StintFuelTarget::Push);
 
+        // Bono calling off the save ends the acceptance and leaves the other orders alone.
+        let before = engineer.orders();
+        engineer.call_off_save();
+        let after = engineer.orders();
+        assert!(!after.accept_save_plan);
+        assert_eq!(after.stint_fuel, before.stint_fuel);
+        tool.handle(json!({ "accept_save_plan": true }))
+            .await
+            .unwrap();
+
         // False clears accept_save_plan.
         tool.handle(json!({ "accept_save_plan": false }))
             .await

@@ -1085,6 +1085,25 @@ impl FuelSaveTracker {
         events
     }
 
+    /// Calls off the running save. That ends the pilot's acceptance too (the controller clears the
+    /// order), so only accepting a save again starts one in this stint.
+    fn abort_save(&mut self, current_stint: u32, events: &mut Vec<FuelSaveEvent>) {
+        self.state = FuelSaveState::Idle;
+        self.aborted_this_stint = true;
+        self.last_accept_save_plan = false;
+        self.active_save_pct = None;
+        self.awaiting_adopted_snapshot = false;
+        self.adopted_snap_at_s = None;
+        // A later weak saving order mustn't be compared with the plan that failed.
+        self.last_offered_save_stops_mean = None;
+        self.last_offered_save_pct = None;
+        self.reset_streaks();
+        events.push(FuelSaveEvent::Aborted {
+            stint: current_stint,
+            clear_adoption: true,
+        });
+    }
+
     fn tick_active_auto(
         &mut self,
         tick: &FuelTrackerTick<'_>,
@@ -1279,16 +1298,7 @@ impl FuelSaveTracker {
                         && push_drop >= required_drop
                         && plain.expected.p_dry <= MAX_P_DRY_GATE;
                     if self.paired_failed_snapshots >= 2 {
-                        self.state = FuelSaveState::Idle;
-                        self.aborted_this_stint = true;
-                        self.active_save_pct = None;
-                        self.awaiting_adopted_snapshot = false;
-                        self.adopted_snap_at_s = None;
-                        self.reset_streaks();
-                        events.push(FuelSaveEvent::Aborted {
-                            stint: current_stint,
-                            clear_adoption: true,
-                        });
+                        self.abort_save(current_stint, events);
                         return;
                     }
                     if goal == SaveGoal::CutStopAcrossRace && self.paired_banked_snapshots >= 2 {
@@ -1376,16 +1386,7 @@ impl FuelSaveTracker {
                     self.abort_snapshots = self.abort_snapshots.saturating_add(1);
                 }
                 if self.abort_snapshots >= 2 {
-                    self.state = FuelSaveState::Idle;
-                    self.aborted_this_stint = true;
-                    self.active_save_pct = None;
-                    self.awaiting_adopted_snapshot = false;
-                    self.adopted_snap_at_s = None;
-                    self.reset_streaks();
-                    events.push(FuelSaveEvent::Aborted {
-                        stint: current_stint,
-                        clear_adoption: true,
-                    });
+                    self.abort_save(current_stint, events);
                     return;
                 }
             }
@@ -1408,16 +1409,7 @@ impl FuelSaveTracker {
         if let Some(profile) = tick.profile
             && req_save_pct > profile.s_max + 1e-3
         {
-            self.state = FuelSaveState::Idle;
-            self.aborted_this_stint = true;
-            self.active_save_pct = None;
-            self.awaiting_adopted_snapshot = false;
-            self.adopted_snap_at_s = None;
-            self.reset_streaks();
-            events.push(FuelSaveEvent::Aborted {
-                stint: current_stint,
-                clear_adoption: true,
-            });
+            self.abort_save(current_stint, events);
             return;
         }
 
@@ -6939,7 +6931,7 @@ mod tests {
         edit: impl Fn(u32, &mut StrategySnapshot),
     ) -> Vec<(u32, &'static str)> {
         let profile = test_profile();
-        let orders = DriverStrategyOrders {
+        let mut orders = DriverStrategyOrders {
             accept_save_plan: true,
             ..DriverStrategyOrders::default()
         };
@@ -6964,7 +6956,11 @@ mod tests {
                 match e {
                     FuelSaveEvent::AutoInitiate { .. } => calls.push((lap, "start")),
                     FuelSaveEvent::TargetBanked { .. } => calls.push((lap, "banked")),
-                    FuelSaveEvent::Aborted { .. } => calls.push((lap, "aborted")),
+                    FuelSaveEvent::Aborted { .. } => {
+                        calls.push((lap, "aborted"));
+                        // The controller ends the acceptance.
+                        orders.accept_save_plan = false;
+                    }
                     _ => {}
                 }
             }
@@ -7539,41 +7535,72 @@ mod tests {
             accept_save_plan: true,
             ..DriverStrategyOrders::default()
         };
-        let cancelled = DriverStrategyOrders::default();
-        let snap = |lap: u32| {
-            let mut snap = snap_advisory(f64::from(lap) * 100.0, 1, 4.0, 60.0, 2, 0.0, 0.0);
-            let mut save = snap.advisory_save.take().unwrap();
-            save.expected.stops_mean = 1.0;
-            snap.plans[0].expected.stops_mean = 2.0;
-            snap.plans.insert(0, save);
-            snap
+        let cleared = DriverStrategyOrders::default();
+        let with_target = |target| {
+            let mut orders = DriverStrategyOrders::default();
+            orders.stint_fuel.insert(1, target);
+            orders
         };
-        // Cancelled after the abort and then accepted again, or accepted for the first time while
-        // the aborted call waits to replay: the save starts, without the old call.
-        for (before, first) in [(&accepted, &cancelled), (&cancelled, &accepted)] {
+        let push = with_target(StintFuelTarget::Push);
+        let weak_save = with_target(StintFuelTarget::SavePct(2.0));
+        // What the pilot says after the abort, before accepting a save again on lap 10.
+        for (next, dropped) in [
+            (&cleared, false),
+            (&cleared, true),
+            (&accepted, true),
+            (&push, false),
+            (&weak_save, false),
+        ] {
             let mut tracker = FuelSaveTracker::new();
-            tracker.stint = 1;
-            tracker.epoch = Some(1);
-            tracker.last_accept_save_plan = before.accept_save_plan;
-            tracker.last_resolved_driver_target = Some(StintFuelTarget::default());
-            tracker.aborted_this_stint = true;
-            tracker.rearm_dropped(FuelSaveDropKind::Aborted);
             let mut calls = Vec::new();
-            for (lap, orders) in [(10, first), (11, &accepted)] {
-                let s = snap(lap);
-                calls.extend(tracker.tick(&make_tick(
-                    lap,
-                    0,
-                    AutoFuelSaving::Auto,
-                    Some(&s),
-                    orders,
-                    &profile,
-                )));
+            for lap in 5..11 {
+                let mut snap = snap_advisory(f64::from(lap) * 100.0, 1, 4.0, 60.0, 2, 0.0, 0.0);
+                snap.plans[0].expected.stops_mean = 2.0;
+                let mut save = snap.advisory_save.take().unwrap();
+                save.expected.stops_mean = 1.0;
+                let orders = match lap {
+                    5..8 | 10 => &accepted,
+                    _ => next,
+                };
+                if orders.accept_save_plan {
+                    // It loses to pushing on laps 6 and 7.
+                    snap.plans.insert(usize::from((6..8).contains(&lap)), save);
+                    if (6..8).contains(&lap) {
+                        snap.plans[1].expected.p_dry = 0.02;
+                    }
+                } else {
+                    let mut order = snap.plans[0].clone();
+                    order.r#move = Move::StayOutSave {
+                        goal: SaveGoal::DriverOrder,
+                        plan: StintFuelPlan::single_stint(1, 2.0),
+                    };
+                    snap.plans.push(order);
+                    snap.advisory_save = Some(save);
+                }
+                let t = make_tick(lap, 0, AutoFuelSaving::Auto, Some(&snap), orders, &profile);
+                for e in tracker.tick(&t) {
+                    match e {
+                        FuelSaveEvent::AutoInitiate { .. } => calls.push((lap, "start")),
+                        FuelSaveEvent::Aborted { .. } => calls.push((lap, "aborted")),
+                        FuelSaveEvent::WeakSaveOrder { .. } => calls.push((lap, "weak")),
+                        _ => {}
+                    }
+                }
+                if lap == 7 && dropped {
+                    tracker.rearm_dropped(FuelSaveDropKind::Aborted);
+                }
             }
-            let started = |e: &FuelSaveEvent| matches!(e, FuelSaveEvent::AutoInitiate { .. });
-            assert!(calls.iter().any(started), "{calls:?}");
-            let aborted = |e: &FuelSaveEvent| matches!(e, FuelSaveEvent::Aborted { .. });
-            assert!(!calls.iter().any(aborted), "{calls:?}");
+            let mut expected = vec![(5, "start"), (7, "aborted")];
+            if next.accept_save_plan {
+                // Accepted again before the dropped call replays.
+                expected.push((8, "start"));
+            } else {
+                if dropped {
+                    expected.push((8, "aborted"));
+                }
+                expected.push((10, "start"));
+            }
+            assert_eq!(calls, expected, "{next:?}");
         }
     }
 
