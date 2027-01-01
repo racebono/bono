@@ -129,10 +129,6 @@ impl<'de> Deserialize<'de> for StintFuelSchedule {
 }
 
 impl StintFuelSchedule {
-    pub fn constant(target: StintFuelTarget) -> Self {
-        Self::Constant(target)
-    }
-
     /// Validates and constructs a multi-phase schedule. Enforces `1..=MAX_STINT_FUEL_PHASES`,
     /// explicit-only targets (no `Auto`), and bounds on all phases except the last. Normalizes a
     /// single unbounded phase to [`Self::Constant`].
@@ -249,19 +245,6 @@ impl StintFuelSchedule {
                         StintFuelTarget::TargetBurn(_) | StintFuelTarget::SavePct(_)
                     )
                 })
-            }
-        }
-    }
-
-    /// True if the active phase or any later phase in this stint is non-`Auto`.
-    pub fn has_non_auto_from(&self, race_lap: u32, stint_lap: u32) -> bool {
-        match self {
-            Self::Constant(t) => !matches!(t, StintFuelTarget::Auto { .. }),
-            Self::Phases(phases) => {
-                let (idx, _) = self.resolve_at(race_lap, stint_lap);
-                phases[idx..]
-                    .iter()
-                    .any(|p| !matches!(p.target, StintFuelTarget::Auto { .. }))
             }
         }
     }

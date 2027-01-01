@@ -61,6 +61,19 @@ pub enum FuelSaveDropKind {
     TargetBanked,
     Aborted,
     WeakSaveOrder,
+    PhaseTransition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhaseCueHint {
+    UntilLap(u32),
+    PushForNow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoPhaseMode {
+    OpeningPush,
+    Saving,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,12 +98,17 @@ pub struct FuelSaveCue {
     pub motor_map_step_up: bool,
     pub short_shift_rpm: Option<u32>,
     pub gain_s: Option<f64>,
+    pub phase_hint: Option<PhaseCueHint>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FuelSaveEvent {
     AutoInitiate { cue: FuelSaveCue },
     Proposed { cue: FuelSaveCue },
+    PhaseTransition {
+        lap: u32,
+        next_cue: Option<FuelSaveCue>,
+    },
     OnTarget { cue: FuelSaveCue },
     OverSavingEaseOff { cue: FuelSaveCue },
     OverSavingDropZone { cue: FuelSaveCue },
@@ -128,6 +146,7 @@ pub struct LapFeedback {
 pub struct FuelTrackerTick<'a> {
     pub epoch: i64,
     pub lap: u32,
+    pub stint_start_lap: u32,
     pub pit_stops: u32,
     pub in_pit_lane: bool,
     pub finished_or_retired: bool,
@@ -465,7 +484,7 @@ fn plain_stay_reaches_target(
 /// Minimum expected time gain (s) to speak a one-time `Proposed` offer.
 pub const PROPOSE_MIN_GAIN_S: f64 = 4.0;
 
-/// `plan`'s saving percentage for `stint` when it is a real saving within the pilot's
+/// `plan`'s peak saving percentage for `stint` when it is a real saving within the pilot's
 /// `max_save_pct` cap and what the car can save (`profile.s_max`), otherwise `None`.
 pub(crate) fn usable_save_pct(
     plan: &super::StintFuelPlan,
@@ -473,7 +492,7 @@ pub(crate) fn usable_save_pct(
     max_save_pct: Option<f64>,
     profile: Option<&FuelSaveProfile>,
 ) -> Option<f64> {
-    let pct = plan.save_pct_for(stint);
+    let pct = plan.max_save_pct_for(stint);
     (pct.is_finite()
         && pct > 0.1
         && max_save_pct.is_none_or(|cap| pct <= cap + 1e-6)
@@ -573,6 +592,17 @@ pub struct FuelSaveTracker {
     /// `BackedOff`, so explicitly re-accepting saving after `AutoBackoff` exits `BackedOff`.
     last_accept_save_plan: bool,
     backed_off_saw_push: bool,
+    /// Last resolved explicit driver-order `(stint, phase_idx, target)` for detecting intra-stint
+    /// phase boundary transitions.
+    last_order_phase: Option<(u32, usize, super::orders::StintFuelTarget)>,
+    /// Current phase mode of a stateless `ActiveAuto` multi-phase plan (`OpeningPush` vs `Saving`).
+    active_auto_phase: Option<AutoPhaseMode>,
+    auto_phase_flip_snaps: u32,
+    last_auto_phase_snap_at_s: Option<f64>,
+    /// Most recent emitted `PhaseTransition` `(stint, lap, next_cue)` and pending re-emit slot if
+    /// dropped before speaking.
+    last_emitted_phase_transition: Option<(u32, u32, Option<FuelSaveCue>)>,
+    reemit_phase_transition: Option<(u32, Option<FuelSaveCue>)>,
 }
 
 impl FuelSaveTracker {
@@ -647,6 +677,14 @@ impl FuelSaveTracker {
                 self.weak_order_snaps = 0;
                 self.last_weak_order_snap_at_s = None;
             }
+            FuelSaveDropKind::PhaseTransition => {
+                if let Some((stint, lap, cue)) = self.last_emitted_phase_transition.clone()
+                    && stint == self.stint
+                {
+                    self.reemit_phase_transition = Some((lap, cue));
+                    self.reemit_driver_target = self.last_resolved_driver_target;
+                }
+            }
         }
     }
 
@@ -699,6 +737,12 @@ impl FuelSaveTracker {
         self.reemit_driver_target = None;
         self.last_resolved_driver_target = None;
         self.backed_off_saw_push = false;
+        self.last_order_phase = None;
+        self.active_auto_phase = None;
+        self.auto_phase_flip_snaps = 0;
+        self.last_auto_phase_snap_at_s = None;
+        self.last_emitted_phase_transition = None;
+        self.reemit_phase_transition = None;
     }
 
     fn reset_streaks(&mut self) {
@@ -706,6 +750,8 @@ impl FuelSaveTracker {
         self.banked_snapshots = 0;
         self.last_abort_snap_at_s = None;
         self.abort_snapshots = 0;
+        self.auto_phase_flip_snaps = 0;
+        self.last_auto_phase_snap_at_s = None;
         self.baseline_push_stops_mean = None;
         self.baseline_save_stops_mean = None;
         self.last_save_stops_mean = None;
@@ -780,9 +826,13 @@ impl FuelSaveTracker {
 
         let is_final_stint = active_stay_plan(tick.orders, tick.strategy)
             .is_some_and(plan_reaches_flag);
-        let driver_target = tick
+        let stint_start_lap = tick.stint_start_lap.max(1);
+        let stint_lap = tick.lap.saturating_sub(stint_start_lap).saturating_add(1);
+        let active_schedule = tick
             .orders
-            .resolve_stint_target(current_stint, is_final_stint);
+            .resolve_stint_schedule(current_stint, is_final_stint);
+        let (phase_idx, driver_target) = active_schedule.resolve_at(tick.lap, stint_lap);
+        let has_later_saving = active_schedule.has_explicit_saving_from(tick.lap, stint_lap);
         let accept_revoked = prev_accept_save_plan && !tick.orders.accept_save_plan;
         if tick.orders.accept_save_plan && !prev_accept_save_plan {
             self.aborted_this_stint = false;
@@ -825,11 +875,136 @@ impl FuelSaveTracker {
                 return events;
             }
         }
+        if let Some((lap, next_cue)) = self.reemit_phase_transition.take() {
+            self.reemit_driver_target = None;
+            if !order_changed && !box_now_leads {
+                events.push(FuelSaveEvent::PhaseTransition { lap, next_cue });
+                return events;
+            }
+        }
 
         let base_burn = tick
             .base_push_burn
             .or_else(|| tick.profile.map(|p| p.lap_burn))
             .filter(|b| b.is_finite() && *b > 0.0);
+
+        let prev_order_phase = self.last_order_phase;
+        self.last_order_phase = Some((current_stint, phase_idx, driver_target));
+        if let Some((prev_stint, prev_idx, _)) = prev_order_phase
+            && prev_stint == current_stint
+            && phase_idx > prev_idx
+            && active_schedule.is_multi_phase()
+        {
+            // Advance feedback lap floor past the previous phase's final lap so async `LastLap`
+            // verdicts from the prior phase never trigger false coaching against the new phase.
+            let boundary_lap = tick.lap.saturating_sub(1);
+            let floor = tick
+                .last_lap
+                .map(|fb| fb.lap)
+                .into_iter()
+                .chain(tick.last_completed_lap)
+                .chain(std::iter::once(boundary_lap))
+                .max();
+            self.last_feedback_lap = match (self.last_feedback_lap, floor) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            self.reset_streaks();
+
+            // If a final-stint / ExactLap save-then-push order already emitted TargetBanked early,
+            // suppress a duplicate PhaseTransition when until_lap arrives on the Push tail.
+            let already_banked_to_push = self.state == FuelSaveState::TargetBanked
+                && self.banked_this_stint
+                && matches!(driver_target, super::orders::StintFuelTarget::Push);
+            if !already_banked_to_push {
+                let next_cue = match driver_target {
+                    super::orders::StintFuelTarget::Push => {
+                        if self.state == FuelSaveState::ActiveAuto {
+                            events.push(FuelSaveEvent::SyncAdoption(false));
+                        }
+                        self.state = FuelSaveState::Idle;
+                        self.active_save_pct = None;
+                        self.banked_driver_target = None;
+                        None
+                    }
+                    super::orders::StintFuelTarget::SavePct(p) => {
+                        let req_save_pct = p.clamp(0.0, 95.0);
+                        let target_burn =
+                            base_burn.map_or(0.0, |base| base * (1.0 - req_save_pct / 100.0));
+                        let goal = active_goal_from_strategy(tick.strategy).unwrap_or(
+                            if is_final_stint {
+                                SaveGoal::SkipFinalSplash
+                            } else {
+                                SaveGoal::CutStopAcrossRace
+                            },
+                        );
+                        let hint = active_schedule
+                            .next_transition_lap(tick.lap, stint_lap, stint_start_lap)
+                            .and_then(|(until, next_t)| {
+                                matches!(next_t, super::orders::StintFuelTarget::Push)
+                                    .then_some(PhaseCueHint::UntilLap(until))
+                            });
+                        self.state = FuelSaveState::ActiveDriverOrder;
+                        self.active_goal = Some(goal);
+                        self.active_save_pct = Some(req_save_pct);
+                        self.announced_save_pct = Some(req_save_pct);
+                        self.last_update_lap = Some(tick.lap);
+                        let cue = build_cue(
+                            tick,
+                            goal,
+                            current_stint,
+                            req_save_pct,
+                            target_burn,
+                            None,
+                            hint,
+                        );
+                        self.announced_zone_count = Some(cue.zones.len());
+                        Some(cue)
+                    }
+                    super::orders::StintFuelTarget::TargetBurn(b) => {
+                        let req_save_pct = base_burn
+                            .map_or(0.0, |base| ((1.0 - b / base) * 100.0).clamp(0.0, 95.0));
+                        let goal = active_goal_from_strategy(tick.strategy).unwrap_or(
+                            if is_final_stint {
+                                SaveGoal::SkipFinalSplash
+                            } else {
+                                SaveGoal::CutStopAcrossRace
+                            },
+                        );
+                        let hint = active_schedule
+                            .next_transition_lap(tick.lap, stint_lap, stint_start_lap)
+                            .and_then(|(until, next_t)| {
+                                matches!(next_t, super::orders::StintFuelTarget::Push)
+                                    .then_some(PhaseCueHint::UntilLap(until))
+                            });
+                        self.state = FuelSaveState::ActiveDriverOrder;
+                        self.active_goal = Some(goal);
+                        self.active_save_pct = Some(req_save_pct);
+                        self.announced_save_pct = Some(req_save_pct);
+                        self.last_update_lap = Some(tick.lap);
+                        let cue = build_cue(
+                            tick,
+                            goal,
+                            current_stint,
+                            req_save_pct,
+                            b,
+                            None,
+                            hint,
+                        );
+                        self.announced_zone_count = Some(cue.zones.len());
+                        Some(cue)
+                    }
+                    super::orders::StintFuelTarget::Auto { .. } => None,
+                };
+                self.last_emitted_phase_transition =
+                    Some((current_stint, tick.lap, next_cue.clone()));
+                events.push(FuelSaveEvent::PhaseTransition {
+                    lap: tick.lap,
+                    next_cue,
+                });
+                return events;
+            }
+        }
 
         // The pilot cancelled the accepted plan: stay quiet for the rest of the stint, even if no
         // save was running or they ordered `Push` too, so a later one doesn't start against their
@@ -971,7 +1146,7 @@ impl FuelSaveTracker {
                             Move::StayOutSave {
                                 goal: SaveGoal::DriverOrder,
                                 plan,
-                            } if (plan.save_pct_for(current_stint) - req_save_pct).abs() <= 0.5
+                            } if (plan.save_pct_at(current_stint, tick.lap, stint_lap) - req_save_pct).abs() <= 0.5
                         )
                     })
                 {
@@ -1032,7 +1207,7 @@ impl FuelSaveTracker {
                 let was_auto = self.state == FuelSaveState::ActiveAuto;
                 if self.state == FuelSaveState::BackedOff {
                     self.backed_off_saw_push = true;
-                } else {
+                } else if !(self.state == FuelSaveState::TargetBanked && self.banked_this_stint) {
                     self.state = FuelSaveState::Idle;
                 }
                 self.active_save_pct = None;
@@ -1040,7 +1215,9 @@ impl FuelSaveTracker {
                 if was_auto {
                     events.push(FuelSaveEvent::SyncAdoption(false));
                 }
-                self.check_push_order_conflict(tick, current_stint, base_burn, &mut events);
+                if !has_later_saving && !self.banked_this_stint {
+                    self.check_push_order_conflict(tick, current_stint, base_burn, &mut events);
+                }
                 return events;
             }
             super::orders::StintFuelTarget::Auto { max_save_pct } => {
@@ -1398,23 +1575,95 @@ impl FuelSaveTracker {
             self.last_abort_snap_at_s = None;
         }
 
-        let (goal, req_save_pct) = match live_save
+        let stint_start_lap = tick.stint_start_lap.max(1);
+        let stint_lap = tick.lap.saturating_sub(stint_start_lap).saturating_add(1);
+        let (goal, cur_save_pct, max_save_pct) = match live_save
             .and_then(|p| match &p.r#move {
-                Move::StayOutSave { goal, plan } => Some((*goal, plan.save_pct_for(current_stint))),
+                Move::StayOutSave { goal, plan } => Some((
+                    *goal,
+                    plan.save_pct_at(current_stint, tick.lap, stint_lap),
+                    plan.max_save_pct_for(current_stint),
+                )),
                 _ => None,
             })
-            .or_else(|| self.active_goal.zip(self.active_save_pct))
+            .or_else(|| {
+                self.active_goal
+                    .zip(self.active_save_pct)
+                    .map(|(g, pct)| (g, pct, pct))
+            })
         {
-            Some(pair) => pair,
+            Some(triple) => triple,
             None => return,
         };
 
         if let Some(profile) = tick.profile
-            && req_save_pct > profile.s_max + 1e-3
+            && max_save_pct > profile.s_max + 1e-3
         {
             self.abort_save(current_stint, events);
             return;
         }
+
+        // Stateless ActiveAuto OpeningPush -> Saving transition with 2-snapshot debounce:
+        // stay quiet while the live winning save move is still in an opening push phase; once it
+        // flips to active saving across 2 distinct snapshots (traffic cleared or push laps done),
+        // transition to Saving and emit PhaseTransition.
+        if self.active_auto_phase == Some(AutoPhaseMode::OpeningPush) {
+            if cur_save_pct <= 0.1 {
+                self.auto_phase_flip_snaps = 0;
+                self.last_auto_phase_snap_at_s = None;
+                return;
+            }
+            let distinct = self
+                .last_auto_phase_snap_at_s
+                .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
+            if distinct {
+                self.last_auto_phase_snap_at_s = Some(snap.at_s);
+                self.auto_phase_flip_snaps = self.auto_phase_flip_snaps.saturating_add(1);
+            }
+            if self.auto_phase_flip_snaps >= 2 {
+                self.active_auto_phase = Some(AutoPhaseMode::Saving);
+                self.auto_phase_flip_snaps = 0;
+                self.reset_streaks();
+                let boundary_lap = tick.lap.saturating_sub(1);
+                let floor = tick
+                    .last_lap
+                    .map(|fb| fb.lap)
+                    .into_iter()
+                    .chain(tick.last_completed_lap)
+                    .chain(std::iter::once(boundary_lap))
+                    .max();
+                self.last_feedback_lap = match (self.last_feedback_lap, floor) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                self.active_goal = Some(goal);
+                self.active_save_pct = Some(cur_save_pct);
+                self.announced_save_pct = Some(cur_save_pct);
+                self.last_update_lap = Some(tick.lap);
+                let target_burn = base_burn.map_or(0.0, |b| b * (1.0 - cur_save_pct / 100.0));
+                let cue = build_cue(
+                    tick,
+                    goal,
+                    current_stint,
+                    cur_save_pct,
+                    target_burn,
+                    None,
+                    None,
+                );
+                self.announced_zone_count = Some(cue.zones.len());
+                self.last_emitted_phase_transition =
+                    Some((current_stint, tick.lap, Some(cue.clone())));
+                events.push(FuelSaveEvent::PhaseTransition {
+                    lap: tick.lap,
+                    next_cue: Some(cue),
+                });
+            }
+            return;
+        }
+        if cur_save_pct <= 0.1 {
+            return;
+        }
+        let req_save_pct = cur_save_pct;
 
         self.active_goal = Some(goal);
         self.active_save_pct = Some(req_save_pct);
@@ -1559,10 +1808,32 @@ impl FuelSaveTracker {
             self.check_push_order_conflict(tick, current_stint, base_burn, events);
             return;
         }
-        let Some(req_save_pct) =
+        let Some(max_req_pct) =
             usable_save_pct(plan, current_stint, max_save_pct, tick.profile)
         else {
             return;
+        };
+        let stint_start_lap = tick.stint_start_lap.max(1);
+        let stint_lap = tick.lap.saturating_sub(stint_start_lap).saturating_add(1);
+        let cur_pct = plan.save_pct_at(current_stint, tick.lap, stint_lap);
+        let is_opening_push = cur_pct <= 0.1 && plan.has_any_saving_in(current_stint);
+        let req_save_pct = if is_opening_push {
+            plan.first_saving_phase(current_stint, tick.lap, stint_lap, stint_start_lap)
+                .map_or(max_req_pct, |(_, p)| p)
+        } else {
+            cur_pct
+        };
+        let phase_hint = if is_opening_push {
+            Some(PhaseCueHint::PushForNow)
+        } else if let Some((until_lap, next_pct)) = plan
+            .by_stint
+            .get(&current_stint)
+            .and_then(|s| s.next_transition_lap(tick.lap, stint_lap, stint_start_lap))
+            && next_pct <= 0.1
+        {
+            Some(PhaseCueHint::UntilLap(until_lap))
+        } else {
+            None
         };
 
         // Certainty gate (intentionally NO rival_behind gate); `accept_save_plan` skips the
@@ -1584,7 +1855,7 @@ impl FuelSaveTracker {
                 .iter()
                 .find(|p| matches!(p.r#move, Move::StayOut))
                 .map_or(0.0, |p| p.expected.p_dry);
-            if req_save_pct < 1.5 && stay_p_dry <= 0.03 {
+            if max_req_pct < 1.5 && stay_p_dry <= 0.03 {
                 return;
             }
         }
@@ -1605,15 +1876,21 @@ impl FuelSaveTracker {
             req_save_pct,
             target_burn,
             cue_gain_s,
+            phase_hint,
         );
 
         let auto_clear = accepted
             || (tick.mode == AutoFuelSaving::Auto
                 && auto_gain_clear
-                && req_save_pct <= AUTO_MAX_SAVE_PCT);
+                && max_req_pct <= AUTO_MAX_SAVE_PCT);
         if auto_clear {
             self.state = FuelSaveState::ActiveAuto;
             self.reset_streaks();
+            self.active_auto_phase = Some(if is_opening_push {
+                AutoPhaseMode::OpeningPush
+            } else {
+                AutoPhaseMode::Saving
+            });
             self.reemit_banked = false;
             self.reemit_aborted = false;
             self.active_goal = Some(*goal);
@@ -1716,6 +1993,7 @@ impl FuelSaveTracker {
             req_save_pct,
             target_burn,
             (gain_s >= 1.0).then_some(gain_s),
+            None,
         );
         self.conflict_warned_stint = Some(current_stint);
         self.last_offered_save_stops_mean = Some(adv.expected.stops_mean);
@@ -1804,7 +2082,7 @@ impl FuelSaveTracker {
         let cooldown_ok = self
             .last_coach_lap
             .is_none_or(|last| tick.lap.saturating_sub(last) >= COACH_COOLDOWN_LAPS);
-        let cue = build_cue(tick, goal, current_stint, req_save_pct, target_burn, None);
+        let cue = build_cue(tick, goal, current_stint, req_save_pct, target_burn, None, None);
 
         // Free-tow / FCY surplus step-down: if required save dropped >= 1.5% and shed a lift zone
         // (or dropped >= 2.0%), let the driver drop that zone without blaming over-lifting.
@@ -2019,6 +2297,7 @@ fn build_cue(
     save_pct: f64,
     target_burn: f64,
     gain_s: Option<f64>,
+    phase_hint: Option<PhaseCueHint>,
 ) -> FuelSaveCue {
     let zones = tick
         .profile
@@ -2041,6 +2320,7 @@ fn build_cue(
         motor_map_step_up,
         short_shift_rpm,
         gain_s,
+        phase_hint,
     }
 }
 
@@ -2273,6 +2553,7 @@ mod tests {
         FuelTrackerTick {
             epoch: 1,
             lap,
+            stint_start_lap: 1,
             pit_stops,
             in_pit_lane: false,
             finished_or_retired: false,
@@ -7695,6 +7976,488 @@ mod tests {
             tracker.active_save_pct,
             Some(6.0),
             "coached save percentage must stay live while BoxOpposite leads"
+        );
+    }
+
+    #[test]
+    fn driver_order_save_then_push_coaches_save_without_over_lift_nag_and_announces_push_on_until_lap() {
+        use super::super::orders::{FuelPhase, PhaseBound, StintFuelSchedule};
+
+        let profile = test_profile();
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(
+            1,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(8.0),
+                    bound: Some(PhaseBound::UntilRaceLap(20)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        // Non-final stint (follows: Some(lap 25))
+        let make_snap = |at_s: f64| StrategySnapshot {
+            at_s,
+            root_lap: 15,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![plan_summary(
+                Move::StayOutSave {
+                    goal: SaveGoal::DriverOrder,
+                    plan: StintFuelPlan::single_stint(1, 8.0),
+                },
+                0.0,
+                0.0,
+                2,
+                Some(StopForecast {
+                    share: 1.0,
+                    lap_p10: 25,
+                    lap_median: 25,
+                    lap_p90: 25,
+                    compound: Compound::from_name("Medium"),
+                    compound_share: 1.0,
+                    tyre_action: StopTyreAction::FullSet,
+                }),
+            )],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+
+        let mut tracker = FuelSaveTracker::new();
+        for lap in 15..20 {
+            let s = make_snap(f64::from(lap) * 100.0);
+            let mut t = make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &orders, &profile);
+            t.stint_start_lap = 1;
+            t.push_margin_laps_to_target = Some(1.0);
+            if lap > 15 {
+                // Lifting 8.0% cleanly against ordered 8.0% -> never OverSavingEaseOff or TargetBanked
+                t.last_lap = Some(LapFeedback {
+                    lap: lap - 1,
+                    clean_green: true,
+                    actual_burn: Some(profile.lap_burn * 0.92),
+                    obs: LapSavingObs {
+                        observed_coast_save_pct: Some(8.0),
+                        observed_short_shift: false,
+                    },
+                });
+            }
+            let ev = tracker.tick(&t);
+            assert!(
+                !ev.iter().any(|e| matches!(
+                    e,
+                    FuelSaveEvent::OverSavingEaseOff { .. } | FuelSaveEvent::TargetBanked { .. }
+                )),
+                "L{lap}: non-final save-then-push must not nag OverSavingEaseOff or TargetBanked early: {ev:?}"
+            );
+        }
+
+        // Lap 20: crosses UntilRaceLap(20) -> emits PhaseTransition { lap: 20, next_cue: None }
+        let s20 = make_snap(2000.0);
+        let mut t20 = make_tick(20, 0, AutoFuelSaving::Propose, Some(&s20), &orders, &profile);
+        t20.stint_start_lap = 1;
+        let ev20 = tracker.tick(&t20);
+        assert!(
+            ev20.iter().any(|e| matches!(
+                e,
+                FuelSaveEvent::PhaseTransition {
+                    lap: 20,
+                    next_cue: None
+                }
+            )),
+            "L20 must emit PhaseTransition(push), got {ev20:?}"
+        );
+
+        // Lap 21+: stays silent while pushing
+        let s21 = make_snap(2100.0);
+        let mut t21 = make_tick(21, 0, AutoFuelSaving::Propose, Some(&s21), &orders, &profile);
+        t21.stint_start_lap = 1;
+        let ev21 = tracker.tick(&t21);
+        assert!(
+            !ev21.iter().any(|e| matches!(e, FuelSaveEvent::PhaseTransition { .. })),
+            "L21 must stay silent after transition, got {ev21:?}"
+        );
+    }
+
+    #[test]
+    fn driver_order_step_down_resets_streaks_and_ignores_late_prior_phase_feedback() {
+        use super::super::orders::{FuelPhase, PhaseBound, StintFuelSchedule};
+
+        let profile = test_profile();
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(
+            1,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(8.0),
+                    bound: Some(PhaseBound::UntilRaceLap(15)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(4.0),
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        let mut tracker = FuelSaveTracker::new();
+        let mut t14 = make_tick(14, 0, AutoFuelSaving::Propose, None, &orders, &profile);
+        t14.stint_start_lap = 1;
+        let _ = tracker.tick(&t14);
+
+        // Lap 15 tick A: crosses boundary before Lap 14 verdict settles
+        let mut t15a = make_tick(15, 0, AutoFuelSaving::Propose, None, &orders, &profile);
+        t15a.stint_start_lap = 1;
+        t15a.last_completed_lap = Some(14);
+        let ev15a = tracker.tick(&t15a);
+        assert!(
+            ev15a.iter().any(|e| matches!(
+                e,
+                FuelSaveEvent::PhaseTransition {
+                    lap: 15,
+                    next_cue: Some(cue)
+                } if (cue.save_pct - 4.0).abs() < 1e-6
+            )),
+            "L15 must emit PhaseTransition(4.0%), got {ev15a:?}"
+        );
+
+        // Lap 15 tick B: Lap 14's 8.0% saving telemetry arrives asynchronously -> must NOT be
+        // scored against the 4.0% phase (no false OverSavingEaseOff or streak increment!)
+        let mut t15b = make_tick(15, 0, AutoFuelSaving::Propose, None, &orders, &profile);
+        t15b.stint_start_lap = 1;
+        t15b.last_lap = Some(LapFeedback {
+            lap: 14,
+            clean_green: true,
+            actual_burn: Some(profile.lap_burn * 0.92),
+            obs: LapSavingObs {
+                observed_coast_save_pct: Some(8.0),
+                observed_short_shift: false,
+            },
+        });
+        let ev15b = tracker.tick(&t15b);
+        assert!(
+            !ev15b
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::OverSavingEaseOff { .. })),
+            "late Lap 14 feedback must not trigger OverSavingEaseOff on Lap 15: {ev15b:?}"
+        );
+        assert_eq!(
+            tracker.over_lift_streak, 0,
+            "late Lap 14 feedback must not increment over_lift_streak"
+        );
+    }
+
+    #[test]
+    fn driver_order_opening_push_phase_suppresses_order_conflict_and_starts_save_on_boundary() {
+        use super::super::orders::{FuelPhase, PhaseBound, StintFuelSchedule};
+
+        let profile = test_profile();
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(
+            1,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: Some(PhaseBound::UntilRaceLap(8)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(6.0),
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        let mut tracker = FuelSaveTracker::new();
+        for lap in 5..8 {
+            let snap = snap_advisory(f64::from(lap) * 100.0, 1, 5.0, 12.0, 3, 0.0, 0.0);
+            let mut t = make_tick(lap, 0, AutoFuelSaving::Propose, Some(&snap), &orders, &profile);
+            t.stint_start_lap = 1;
+            let ev = tracker.tick(&t);
+            assert!(
+                !ev.iter().any(|e| matches!(
+                    e,
+                    FuelSaveEvent::OrderConflict { .. } | FuelSaveEvent::SilentIgnoreNudge { .. }
+                )),
+                "L{lap}: opening Push phase must not emit OrderConflict or SilentIgnoreNudge: {ev:?}"
+            );
+        }
+
+        // Lap 8: switches to SavePct(6.0)
+        let mut t8 = make_tick(8, 0, AutoFuelSaving::Propose, None, &orders, &profile);
+        t8.stint_start_lap = 1;
+        let ev8 = tracker.tick(&t8);
+        assert!(
+            ev8.iter().any(|e| matches!(
+                e,
+                FuelSaveEvent::PhaseTransition {
+                    lap: 8,
+                    next_cue: Some(cue)
+                } if (cue.save_pct - 6.0).abs() < 1e-6
+            )),
+            "L8 must emit PhaseTransition(6.0%), got {ev8:?}"
+        );
+        assert_eq!(tracker.state(), FuelSaveState::ActiveDriverOrder);
+    }
+
+    #[test]
+    fn driver_order_save_then_push_banks_early_on_final_stint_or_exact_lap() {
+        use super::super::orders::{FuelPhase, PhaseBound, StintFuelSchedule};
+
+        let profile = test_profile();
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(
+            1,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(8.0),
+                    bound: Some(PhaseBound::UntilRaceLap(20)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        // Final stint (`follows: None`)
+        let make_final_snap = |at_s: f64| StrategySnapshot {
+            at_s,
+            root_lap: 17,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![plan_summary(
+                Move::StayOutSave {
+                    goal: SaveGoal::DriverOrder,
+                    plan: StintFuelPlan::single_stint(1, 8.0),
+                },
+                0.0,
+                0.0,
+                2,
+                None,
+            )],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+
+        let mut tracker = FuelSaveTracker::new();
+        // L16-L17: FCY banks fuel early (2 distinct snaps with margin >= 0.30)
+        let mut banked = false;
+        for (lap, at_s) in [(16, 1600.0), (17, 1700.0)] {
+            let s = make_final_snap(at_s);
+            let mut t = make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &orders, &profile);
+            t.stint_start_lap = 1;
+            t.push_margin_laps_to_target = Some(0.45);
+            let ev = tracker.tick(&t);
+            banked |= ev
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. }));
+        }
+        assert!(banked, "final-stint save-then-push must bank early on L17");
+
+        // L20: reaches UntilRaceLap(20) after already banking early -> suppress duplicate PhaseTransition!
+        let s20 = make_final_snap(2000.0);
+        let mut t20 = make_tick(20, 0, AutoFuelSaving::Propose, Some(&s20), &orders, &profile);
+        t20.stint_start_lap = 1;
+        t20.push_margin_laps_to_target = Some(0.50);
+        let ev20 = tracker.tick(&t20);
+        assert!(
+            !ev20
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::PhaseTransition { .. })),
+            "L20 must suppress duplicate PhaseTransition after early TargetBanked: {ev20:?}"
+        );
+    }
+
+    #[test]
+    fn active_auto_push_then_save_stateless_transitions_when_traffic_clears_early() {
+        use super::super::{SavePhase, StintSaveSchedule, orders::PhaseBound};
+
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+        let push_then_save_plan = StintFuelPlan {
+            by_stint: std::collections::BTreeMap::from([(
+                1,
+                StintSaveSchedule::phases(vec![
+                    SavePhase {
+                        save_pct: 0.0,
+                        bound: Some(PhaseBound::UntilRaceLap(9)),
+                    },
+                    SavePhase {
+                        save_pct: 5.5,
+                        bound: None,
+                    },
+                ]),
+            )]),
+            stop_saving_when_banked: true,
+        };
+        let mut snap5 = snap_advisory(500.0, 1, 5.5, 12.0, 2, 0.0, 0.0);
+        snap5.plans[0].expected.stops_mean = 2.0;
+        snap5.advisory_save.as_mut().unwrap().r#move = Move::StayOutSave {
+            goal: SaveGoal::CutStopAcrossRace,
+            plan: push_then_save_plan.clone(),
+        };
+        snap5.advisory_save.as_mut().unwrap().expected.stops_mean = 1.0;
+
+        let mut tracker = FuelSaveTracker::new();
+        let mut t5 = make_tick(5, 0, AutoFuelSaving::Auto, Some(&snap5), &orders, &profile);
+        t5.stint_start_lap = 1;
+        let ev5 = tracker.tick(&t5);
+        assert!(
+            ev5.iter().any(|e| matches!(
+                e,
+                FuelSaveEvent::AutoInitiate { cue }
+                    if cue.phase_hint == Some(PhaseCueHint::PushForNow)
+                        && (cue.save_pct - 5.5).abs() < 1e-6
+            )),
+            "AutoInitiate must carry PhaseCueHint::PushForNow and upcoming 5.5%, got {ev5:?}"
+        );
+
+        // Lap 6: still in opening push (plan.save_pct_at(1, 6, 6) == 0.0) -> stay quiet!
+        let mut snap6 = snap5.clone();
+        snap6.at_s = 600.0;
+        let adv6 = snap6.advisory_save.take().unwrap();
+        snap6.plans.insert(0, adv6);
+        let mut t6 = make_tick(6, 0, AutoFuelSaving::Auto, Some(&snap6), &orders, &profile);
+        t6.stint_start_lap = 1;
+        let ev6 = tracker.tick(&t6);
+        assert!(
+            ev6.is_empty(),
+            "L6 opening push must stay quiet, got {ev6:?}"
+        );
+
+        // Lap 7: traffic cleared early -> steady 5.0% wins #1 across 2 distinct snapshots ->
+        // transitions to Saving and emits PhaseTransition(5.0%)!
+        let mut snap7a = snap6.clone();
+        snap7a.at_s = 700.0;
+        snap7a.plans[0].r#move = Move::StayOutSave {
+            goal: SaveGoal::CutStopAcrossRace,
+            plan: StintFuelPlan::single_stint(1, 5.0),
+        };
+        let mut t7a = make_tick(7, 0, AutoFuelSaving::Auto, Some(&snap7a), &orders, &profile);
+        t7a.stint_start_lap = 1;
+        let ev7a = tracker.tick(&t7a);
+        assert!(
+            ev7a.is_empty(),
+            "first snapshot of OpeningPush -> Saving must debounce, got {ev7a:?}"
+        );
+
+        let mut snap7b = snap7a;
+        snap7b.at_s = 710.0;
+        let mut t7b = make_tick(7, 0, AutoFuelSaving::Auto, Some(&snap7b), &orders, &profile);
+        t7b.stint_start_lap = 1;
+        let ev7b = tracker.tick(&t7b);
+        assert!(
+            ev7b.iter().any(|e| matches!(
+                e,
+                FuelSaveEvent::PhaseTransition {
+                    lap: 7,
+                    next_cue: Some(cue)
+                } if (cue.save_pct - 5.0).abs() < 1e-6
+            )),
+            "second distinct snapshot must emit PhaseTransition(5.0%), got {ev7b:?}"
+        );
+    }
+
+    #[test]
+    fn phase_transition_rearms_when_dropped_and_discards_if_order_changes_or_box_now_leads() {
+        use super::super::orders::{FuelPhase, PhaseBound, StintFuelSchedule};
+
+        let profile = test_profile();
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(
+            1,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(8.0),
+                    bound: Some(PhaseBound::UntilRaceLap(20)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        let mut tracker = FuelSaveTracker::new();
+        let mut t19 = make_tick(19, 0, AutoFuelSaving::Propose, None, &orders, &profile);
+        t19.stint_start_lap = 1;
+        let _ = tracker.tick(&t19);
+
+        let mut t20 = make_tick(20, 0, AutoFuelSaving::Propose, None, &orders, &profile);
+        t20.stint_start_lap = 1;
+        let ev20 = tracker.tick(&t20);
+        assert!(
+            ev20.iter()
+                .any(|e| matches!(e, FuelSaveEvent::PhaseTransition { lap: 20, next_cue: None }))
+        );
+
+        // 1. Re-arm on drop -> re-emits on next clean tick
+        tracker.rearm_dropped(FuelSaveDropKind::PhaseTransition);
+        let ev_re = tracker.tick(&t20);
+        assert!(
+            ev_re
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::PhaseTransition { lap: 20, next_cue: None })),
+            "re-armed PhaseTransition must re-emit: {ev_re:?}"
+        );
+
+        // 2. Re-arm then change order -> discarded
+        tracker.rearm_dropped(FuelSaveDropKind::PhaseTransition);
+        let mut changed = orders.clone();
+        changed
+            .stint_fuel
+            .insert(1, StintFuelTarget::SavePct(5.0).into());
+        let mut t_changed = make_tick(20, 0, AutoFuelSaving::Propose, None, &changed, &profile);
+        t_changed.stint_start_lap = 1;
+        let ev_ch = tracker.tick(&t_changed);
+        assert!(
+            !ev_ch
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::PhaseTransition { .. })),
+            "re-armed PhaseTransition must discard when driver order changes: {ev_ch:?}"
+        );
+
+        // 3. Re-arm then BoxNow leads -> discarded
+        let mut tracker2 = FuelSaveTracker::new();
+        let _ = tracker2.tick(&t19);
+        let _ = tracker2.tick(&t20);
+        tracker2.rearm_dropped(FuelSaveDropKind::PhaseTransition);
+        let box_snap = StrategySnapshot {
+            at_s: 2010.0,
+            root_lap: 20,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![plan_summary(
+                Move::BoxNow(super::super::PitServiceChoice::keep(
+                    super::super::FuelTarget::Full,
+                )),
+                0.0,
+                0.0,
+                2,
+                None,
+            )],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let mut t_box = make_tick(20, 0, AutoFuelSaving::Propose, Some(&box_snap), &orders, &profile);
+        t_box.stint_start_lap = 1;
+        let ev_box = tracker2.tick(&t_box);
+        assert!(
+            !ev_box
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::PhaseTransition { .. })),
+            "re-armed PhaseTransition must discard when BoxNow leads: {ev_box:?}"
         );
     }
 }

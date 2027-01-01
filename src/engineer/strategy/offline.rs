@@ -4129,9 +4129,10 @@ fn benchmark_pr2_fuel_saving_recordings() {
                 .saturating_sub(snap_pr1.moves_evaluated);
             row.max_extra_moves = row.max_extra_moves.max(extra_moves);
             assert!(
-                extra_moves <= 4,
-                "{} L{lap}: added {extra_moves} saving moves (> 4 budget)",
-                entry.name
+                extra_moves <= super::search::MAX_SAVING_MOVES,
+                "{} L{lap}: added {extra_moves} saving moves (> {} budget)",
+                entry.name,
+                super::search::MAX_SAVING_MOVES
             );
             row.laps += 1;
 
@@ -4356,6 +4357,12 @@ fn benchmark_pr2_fuel_saving_recordings() {
                                 } => row.events.push(format!(
                                     "L{current_lap}: WEAK_ORDER({active_save_pct:.1}%)"
                                 )),
+                                FuelSaveSpeechKind::PhaseTransition { lap, next_cue } => {
+                                    row.events.push(format!(
+                                        "L{current_lap}: PHASE_TRANSITION(L{lap}, save={:?})",
+                                        next_cue.as_ref().map(|c| c.save_pct)
+                                    ));
+                                }
                             }
                         }
                         _ => {}
@@ -4558,6 +4565,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
         let init_ev = tracker.tick(&FuelTrackerTick {
             epoch: 1,
             lap: 4,
+            stint_start_lap: 1,
             pit_stops: 0,
             in_pit_lane: false,
             finished_or_retired: false,
@@ -4609,6 +4617,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
             let ev = tracker.tick(&FuelTrackerTick {
                 epoch: 1,
                 lap,
+                stint_start_lap: 1,
                 pit_stops: 0,
                 in_pit_lane: false,
                 finished_or_retired: false,
@@ -4651,6 +4660,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
             let _ = silent_tracker.tick(&FuelTrackerTick {
                 epoch: 1,
                 lap: 4,
+                stint_start_lap: 1,
                 pit_stops: 0,
                 in_pit_lane: false,
                 finished_or_retired: false,
@@ -4676,6 +4686,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                 let ev = silent_tracker.tick(&FuelTrackerTick {
                     epoch: 1,
                     lap,
+                    stint_start_lap: 1,
                     pit_stops: 0,
                     in_pit_lane: false,
                     finished_or_retired: false,
@@ -5282,6 +5293,7 @@ fn multistop_and_rain_paired_stops_mean_never_false_banks() {
         tracker.tick(&FuelTrackerTick {
             epoch: 1,
             lap,
+            stint_start_lap: 1,
             pit_stops: 0,
             in_pit_lane: false,
             finished_or_retired: false,
