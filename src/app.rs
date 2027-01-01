@@ -1,7 +1,7 @@
 use crate::{
     app::{chat::Chat, onboarding::Onboarding, topbar::Topbar},
     button::{Button, ButtonWatcher, Joysticks},
-    config::{Config, RawConfig},
+    config::{ArrayStr, Config, RawConfig},
     engineer::Engineer,
     sim::{ActiveSimulator, SimulatorSettings, replay},
     spotter::Spotter,
@@ -133,8 +133,16 @@ impl App {
         };
 
         let pref_path = Arc::<Utf8Path>::from(pref_path);
+        let preferred_language = preferred_os_language();
         let guard = config.get();
-        let gui = Gui::new(&pref_path, &subsystems, &guard, &client, account.as_ref());
+        let gui = Gui::new(
+            &pref_path,
+            &subsystems,
+            &guard,
+            &client,
+            account.as_ref(),
+            preferred_language,
+        );
         let synth = Synthesizer::new(rt, &guard);
         let engineer = Engineer::new(client, account.clone());
         drop(guard);
@@ -269,7 +277,8 @@ impl App {
             return AppResult::Continue;
         }
 
-        if !self.state.gui.event(rt, &self.state.config, &event) {
+        let current_lang = self.state.engineer.last_spoken_language();
+        if !self.state.gui.event(rt, &self.state.config, &event, current_lang) {
             match event {
                 Event::Window {
                     window_id,
@@ -484,11 +493,12 @@ impl Gui {
         config: &RawConfig,
         client: &reqwest::Client,
         account: Option<&crate::account::Account>,
+        preferred_language: Option<ArrayStr<2>>,
     ) -> Self {
         Self {
             topbar: Topbar::new(pref_path, ss, config, client, account),
             chat: Chat::default(),
-            onboarding: Onboarding::new(config),
+            onboarding: Onboarding::new(config, preferred_language),
             applied_text_scale: None,
         }
     }
@@ -535,9 +545,58 @@ impl Gui {
         self.topbar.settings.changing_button() || self.onboarding.changing_button()
     }
 
-    fn event(&mut self, rt: &Handle, config: &Config, event: &Event) -> bool {
-        self.topbar.event(rt, config, event)
+    fn event(
+        &mut self,
+        rt: &Handle,
+        config: &Config,
+        event: &Event,
+        current_lang: Option<ArrayStr<2>>,
+    ) -> bool {
+        self.topbar.event(rt, config, event, current_lang)
     }
+}
+
+/// The first OS preferred language that Bono has a recommended voice for, queried once on the SDL
+/// main thread per `SDL_GetPreferredLocales` thread-safety documentation.
+fn preferred_os_language() -> Option<ArrayStr<2>> {
+    use sdl3::sys::{locale::SDL_GetPreferredLocales, stdinc::SDL_free};
+    use std::ffi::CStr;
+
+    let mut count = 0;
+    let locales = unsafe { SDL_GetPreferredLocales(&mut count) };
+    if locales.is_null() {
+        return None;
+    }
+    let mut found = None;
+    if count > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(locales, count as usize) };
+        for &locale in slice {
+            if locale.is_null() {
+                break;
+            }
+            let lang_ptr = unsafe { (*locale).language };
+            if lang_ptr.is_null() {
+                continue;
+            }
+            if let Ok(lang) = unsafe { CStr::from_ptr(lang_ptr) }.to_str()
+                && let Some(code) = ArrayStr::<2>::from_str(&lang.to_ascii_lowercase())
+            {
+                let code = crate::language::voice_code(code);
+                let heard_by_stt = topbar::audio::engine::parakeet_knows(code)
+                    || whisper_rs::get_lang_id(&code).is_some();
+                if heard_by_stt
+                    && topbar::audio::voice::RECOMMENDED
+                        .iter()
+                        .any(|entry| entry.lang == &*code)
+                {
+                    found = Some(code);
+                    break;
+                }
+            }
+        }
+    }
+    unsafe { SDL_free(locales.cast()) };
+    found
 }
 
 /// Scales every text style relative to egui's defaults, so repeated calls don't compound.

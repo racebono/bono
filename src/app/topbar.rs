@@ -67,8 +67,14 @@ impl Topbar {
         }
     }
 
-    pub fn event(&mut self, rt: &Handle, config: &Config, event: &Event) -> bool {
-        if self.audio.event(rt, config, event) {
+    pub fn event(
+        &mut self,
+        rt: &Handle,
+        config: &Config,
+        event: &Event,
+        current_lang: Option<crate::config::ArrayStr<2>>,
+    ) -> bool {
+        if self.audio.event(rt, config, event, current_lang) {
             return true;
         }
         return false;

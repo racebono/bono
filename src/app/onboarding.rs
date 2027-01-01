@@ -112,14 +112,17 @@ pub struct Onboarding {
     /// The radio check: the last thing the pilot said wasn't understood
     nothing_heard: bool,
     /// The languages ticked in "I speak": `None` until a box is changed, so they follow the
-    /// settings (and the app's language)
+    /// settings (and the OS / app's language)
     ticked: Option<BTreeSet<ArrayStr<2>>>,
+    /// First OS preferred language with a recommended voice, used as the initial "I speak"
+    /// default when no languages are configured yet (cleared if the pilot picks an app language)
+    preferred_language: Option<ArrayStr<2>>,
     /// What "I speak" is searched for
     search: String,
 }
 
 impl Onboarding {
-    pub fn new(config: &RawConfig) -> Self {
+    pub fn new(config: &RawConfig, preferred_language: Option<ArrayStr<2>>) -> Self {
         Self {
             step: (*config.onboarding() < VERSION).then_some(Step::Welcome),
             simulators: SimulatorsTopbar::default(),
@@ -130,6 +133,7 @@ impl Onboarding {
             pilot_lines: 0,
             nothing_heard: false,
             ticked: None,
+            preferred_language,
             search: String::new(),
         }
     }
@@ -145,7 +149,10 @@ impl Onboarding {
     fn ticked(&self, config: &RawConfig) -> BTreeSet<ArrayStr<2>> {
         self.ticked.clone().unwrap_or_else(|| {
             let voices = config.voices().keys().copied().collect::<Vec<_>>();
-            ticked_at_first(*config.heard_language(), &voices, app_language(config.locale()))
+            let default = self
+                .preferred_language
+                .unwrap_or_else(|| app_language(config.locale()));
+            ticked_at_first(*config.heard_language(), &voices, default)
         })
     }
 
@@ -316,7 +323,14 @@ impl Onboarding {
 
         ui.add_space(8.0);
         ui.strong(t!("onboarding.app_language"));
-        config.maybe_update(|raw| settings::languages(ui, raw));
+        let mut locale_changed = false;
+        config.maybe_update(|raw| {
+            locale_changed = settings::languages(ui, raw);
+            locale_changed
+        });
+        if locale_changed {
+            self.preferred_language = None;
+        }
 
         ui.add_space(8.0);
         ui.strong(t!("onboarding.i_speak"));
@@ -992,6 +1006,16 @@ mod tests {
         assert_eq!(first(None, &[CA, ES], EN), [CA, ES]);
         assert_eq!(first(None, &[], FR), [FR]);
         assert_eq!(first(Some(arrstr!("nn")), &[], EN), [arrstr!("no")]);
+    }
+
+    #[test]
+    fn fresh_onboarding_seeds_spoken_language_from_os_preference() {
+        let raw = RawConfig::default();
+        let onboarding = Onboarding::new(&raw, Some(FR));
+        assert_eq!(onboarding.ticked(&raw), BTreeSet::from([FR]));
+
+        let onboarding_default = Onboarding::new(&raw, None);
+        assert_eq!(onboarding_default.ticked(&raw), BTreeSet::from([EN]));
     }
 
     fn answered(ticked: &[ArrayStr<2>], voices: &[ArrayStr<2>], reply: Option<ArrayStr<2>>) -> Answer {
