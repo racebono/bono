@@ -2730,9 +2730,9 @@ mod tests {
     {
         let profile = test_profile();
         let mut orders = DriverStrategyOrders::default();
-        orders.stint_fuel.insert(1, StintFuelTarget::TargetBurn(3.3));
-        orders.stint_fuel.insert(2, StintFuelTarget::TargetBurn(3.3));
-        orders.stint_fuel.insert(3, StintFuelTarget::Push);
+        orders.stint_fuel.insert(1, StintFuelTarget::TargetBurn(3.3).into());
+        orders.stint_fuel.insert(2, StintFuelTarget::TargetBurn(3.3).into());
+        orders.stint_fuel.insert(3, StintFuelTarget::Push.into());
 
         let mut tracker = FuelSaveTracker::new();
         let follows = Some(StopForecast {
@@ -2825,7 +2825,7 @@ mod tests {
 
         // Case A: Scheduled BoxNow WITH saving post_stop_plan -> stay quiet, do NOT abort or drop adoption.
         let mut post = StintFuelPlan::new();
-        post.by_stint.insert(2, 3.5);
+        post.by_stint.insert(2, 3.5.into());
         let box_with_post = Move::BoxNow(PitServiceChoice {
             post_stop_plan: Some(post),
             ..PitServiceChoice::keep(FuelTarget::Full)
@@ -2897,7 +2897,7 @@ mod tests {
     fn explicit_driver_order_target_banked_fires_once_and_does_not_loop() {
         let profile = test_profile();
         let mut orders = DriverStrategyOrders::default();
-        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.3));
+        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.3).into());
         let mut tracker = FuelSaveTracker::new();
 
         // Final stint (`follows: None`) where StayOutSave(DriverOrder) replaced plain StayOut.
@@ -2965,7 +2965,7 @@ mod tests {
         }
 
         // Changing the explicit order target clears the banked lock and resumes coaching.
-        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(5.0));
+        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(5.0).into());
         let s_new = make_driver_snap(1200.0);
         let mut t_new = make_tick(16, 0, AutoFuelSaving::Off, Some(&s_new), &orders, &profile);
         t_new.push_margin_laps_to_target = Some(0.20);
@@ -3394,7 +3394,7 @@ mod tests {
         min_orders.stop_lap = Some(StopLapOrder::MinLap(10));
         min_orders
             .stint_fuel
-            .insert(1, StintFuelTarget::SavePct(3.0));
+            .insert(1, StintFuelTarget::SavePct(3.0).into());
         let s_min = StrategySnapshot {
             at_s: 800.0,
             root_lap: 10,
@@ -3483,8 +3483,8 @@ mod tests {
 
         let profile = test_profile();
         let mut orders = DriverStrategyOrders {
-            default_fuel: StintFuelTarget::Push,
-            final_stint_fuel: Some(StintFuelTarget::SavePct(3.0)),
+            default_fuel: StintFuelTarget::Push.into(),
+            final_stint_fuel: Some(StintFuelTarget::SavePct(3.0).into()),
             stop_lap: Some(StopLapOrder::ExactLap(20)),
             ..DriverStrategyOrders::default()
         };
@@ -3754,7 +3754,7 @@ mod tests {
         let mut driver_orders = DriverStrategyOrders::default();
         driver_orders
             .stint_fuel
-            .insert(1, StintFuelTarget::SavePct(4.0));
+            .insert(1, StintFuelTarget::SavePct(4.0).into());
         let mut to_init = make_tick(
             5,
             0,
@@ -4050,7 +4050,7 @@ mod tests {
         // Final-stint explicit order still activates even when 3% of MC seeds project an outlier stop.
         let mut order_tracker = FuelSaveTracker::new();
         let mut final_orders = DriverStrategyOrders::default();
-        final_orders.final_stint_fuel = Some(StintFuelTarget::SavePct(3.0));
+        final_orders.final_stint_fuel = Some(StintFuelTarget::SavePct(3.0).into());
         let snap_outlier = StrategySnapshot {
             at_s: 4000.0,
             root_lap: 10,
@@ -4090,10 +4090,10 @@ mod tests {
         let mut tracker = FuelSaveTracker::new();
         let profile = test_profile();
         let mut orders = DriverStrategyOrders::default();
-        orders.default_fuel = StintFuelTarget::Push;
+        orders.default_fuel = StintFuelTarget::Push.into();
 
         let mut plan = StintFuelPlan::new();
-        plan.by_stint.insert(2, 5.0);
+        plan.by_stint.insert(2, 5.0.into());
         let mut adv = plan_summary(
             Move::StayOutSave {
                 goal: SaveGoal::SkipFinalSplash,
@@ -4164,10 +4164,10 @@ mod tests {
         let mut tracker = FuelSaveTracker::new();
         let profile = test_profile();
         let mut orders = DriverStrategyOrders::default();
-        orders.final_stint_fuel = Some(StintFuelTarget::Push);
+        orders.final_stint_fuel = Some(StintFuelTarget::Push.into());
 
         let mut plan = StintFuelPlan::new();
-        plan.by_stint.insert(2, 5.0);
+        plan.by_stint.insert(2, 5.0.into());
         let mut adv = plan_summary(
             Move::StayOutSave {
                 goal: SaveGoal::SkipFinalSplash,
@@ -4281,7 +4281,7 @@ mod tests {
         let auto_orders = DriverStrategyOrders::default();
 
         let mut plan = StintFuelPlan::new();
-        plan.by_stint.insert(2, 5.0);
+        plan.by_stint.insert(2, 5.0.into());
         let mut adv = plan_summary(
             Move::StayOutSave {
                 goal: SaveGoal::SkipFinalSplash,
@@ -4384,7 +4384,7 @@ mod tests {
         // Controller applies BackoffStintToPush(2) -> orders.stint_fuel[2] = Push, and search
         // re-roots publishing SkipFinalSplash in advisory_save again. Must NOT emit OrderConflict!
         let mut backoff_orders = DriverStrategyOrders::default();
-        backoff_orders.stint_fuel.insert(2, StintFuelTarget::Push);
+        backoff_orders.stint_fuel.insert(2, StintFuelTarget::Push.into());
         let after_ev = tracker.tick(&make_tick(
             43,
             1,
@@ -4456,7 +4456,7 @@ mod tests {
         );
 
         // Explicit current-stint SavePct overrides accept_save_plan.
-        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(4.0));
+        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(4.0).into());
         let _ = tracker.tick(&make_tick(
             5,
             0,
@@ -4468,7 +4468,7 @@ mod tests {
         assert_eq!(tracker.state(), FuelSaveState::ActiveDriverOrder);
 
         // Explicit current-stint Push overrides accept_save_plan.
-        orders.stint_fuel.insert(1, StintFuelTarget::Push);
+        orders.stint_fuel.insert(1, StintFuelTarget::Push.into());
         let _ = tracker.tick(&make_tick(
             6,
             0,
@@ -4690,7 +4690,7 @@ mod tests {
 
         // Driver sets weak explicit SavePct(3.9) simulating stops_mean = 1.95 (>= 1.05 + 0.5).
         let mut weak_orders = DriverStrategyOrders::default();
-        weak_orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.9));
+        weak_orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.9).into());
         let make_order_snap = |at_s: f64| {
             let mut order_plan = plan_summary(
                 Move::StayOutSave {
@@ -5273,7 +5273,7 @@ mod tests {
         // Dropped TargetBanked must be discarded if pilot switches to an explicit SavePct order.
         tracker.rearm_dropped(FuelSaveDropKind::TargetBanked);
         let mut ord_changed = orders.clone();
-        ord_changed.stint_fuel.insert(1, StintFuelTarget::SavePct(6.0));
+        ord_changed.stint_fuel.insert(1, StintFuelTarget::SavePct(6.0).into());
         let s_after = make_snap(500.0, vec![stay_1]);
         let ev_ord = tracker.tick(&make_tick(23, 0, AutoFuelSaving::Propose, Some(&s_after), &ord_changed, &profile));
         assert!(
@@ -5446,7 +5446,7 @@ mod tests {
         // or block Aborted when CutStopAcrossRace disappears from plans!
         let orders_final_push = DriverStrategyOrders {
             accept_save_plan: true,
-            final_stint_fuel: Some(StintFuelTarget::Push),
+            final_stint_fuel: Some(StintFuelTarget::Push.into()),
             ..DriverStrategyOrders::default()
         };
         let mut t_a = FuelSaveTracker::new();
@@ -5847,7 +5847,7 @@ mod tests {
         let default_orders = DriverStrategyOrders::default();
         let _ = t_a.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_prop), &default_orders, &profile));
         let mut ord42 = DriverStrategyOrders::default();
-        ord42.stint_fuel.insert(1, StintFuelTarget::SavePct(4.2));
+        ord42.stint_fuel.insert(1, StintFuelTarget::SavePct(4.2).into());
         for (lap, at_s) in [(6_u32, 200.0), (7, 300.0)] {
             let s = make_driver_snap(at_s, 4.2, 1.05, Some(2.0));
             let _ = t_a.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord42, &profile));
@@ -5867,7 +5867,7 @@ mod tests {
         let mut t_b = FuelSaveTracker::new();
         let _ = t_b.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_prop), &default_orders, &profile));
         let mut ord50 = DriverStrategyOrders::default();
-        ord50.stint_fuel.insert(1, StintFuelTarget::SavePct(5.0));
+        ord50.stint_fuel.insert(1, StintFuelTarget::SavePct(5.0).into());
         for (lap, at_s) in [(6_u32, 200.0), (7, 300.0)] {
             let s = make_driver_snap(at_s, 5.0, 2.0, Some(2.0));
             let ev = t_b.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord50, &profile));
@@ -5935,11 +5935,11 @@ mod tests {
             rivals: Vec::new(),
         };
         let mut push_ord = DriverStrategyOrders::default();
-        push_ord.stint_fuel.insert(1, StintFuelTarget::Push);
+        push_ord.stint_fuel.insert(1, StintFuelTarget::Push.into());
         let ev_conf = t_d.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_conf), &push_ord, &profile));
         assert!(ev_conf.iter().any(|e| matches!(e, FuelSaveEvent::OrderConflict { .. })));
         let mut ord40 = DriverStrategyOrders::default();
-        ord40.stint_fuel.insert(1, StintFuelTarget::SavePct(4.0));
+        ord40.stint_fuel.insert(1, StintFuelTarget::SavePct(4.0).into());
         for (lap, at_s) in [(6_u32, 200.0), (7, 300.0)] {
             let s = make_driver_snap(at_s, 4.0, 2.0, None);
             let ev = t_d.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord40, &profile));
@@ -6005,7 +6005,7 @@ mod tests {
         };
         let _ = t_e.tick(&make_tick(8, 0, AutoFuelSaving::Propose, Some(&s_shift), &accepted, &profile));
         let mut ord34 = DriverStrategyOrders::default();
-        ord34.stint_fuel.insert(1, StintFuelTarget::SavePct(3.4));
+        ord34.stint_fuel.insert(1, StintFuelTarget::SavePct(3.4).into());
         for (lap, at_s) in [(9_u32, 300.0), (10, 400.0)] {
             let s = make_driver_snap(at_s, 3.4, 2.0, None);
             let ev = t_e.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord34, &profile));
@@ -6287,7 +6287,7 @@ mod tests {
         tracker.stint = 1;
         tracker.state = FuelSaveState::BackedOff;
         let mut push_orders = DriverStrategyOrders::default();
-        push_orders.stint_fuel.insert(1, StintFuelTarget::Push);
+        push_orders.stint_fuel.insert(1, StintFuelTarget::Push.into());
         let _ = tracker.tick(&make_tick(12, 0, AutoFuelSaving::Auto, Some(&snap_plans), &push_orders, &profile));
         assert_eq!(tracker.state(), FuelSaveState::BackedOff);
 
@@ -6331,7 +6331,7 @@ mod tests {
         tracker.note_offered_save_plan(1.05, 5.0);
 
         let mut strong_orders = DriverStrategyOrders::default();
-        strong_orders.stint_fuel.insert(1, StintFuelTarget::SavePct(5.5));
+        strong_orders.stint_fuel.insert(1, StintFuelTarget::SavePct(5.5).into());
 
         // Two distinct stale pre-order StayOut snapshots (push pace, stops_mean=2.0) arrive before
         // worker re-roots DriverOrder(5.5%): must NOT fire false WeakSaveOrder!
@@ -7180,7 +7180,7 @@ mod tests {
         let auto = DriverStrategyOrders::default();
         let mut push = DriverStrategyOrders::default();
         push.stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::Push);
+            .insert(1, super::super::orders::StintFuelTarget::Push.into());
         for orders in [&auto, &push] {
             let mut tracker = FuelSaveTracker::new();
             for lap in 5..10 {
@@ -7260,7 +7260,7 @@ mod tests {
         let cleared = DriverStrategyOrders::default();
         let mut push = DriverStrategyOrders::default();
         push.stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::Push);
+            .insert(1, super::super::orders::StintFuelTarget::Push.into());
 
         // Accepted before any save was available, then "cancel it, I'm pushing this stint".
         let mut tracker = FuelSaveTracker::new();
@@ -7291,7 +7291,7 @@ mod tests {
         let auto = DriverStrategyOrders::default();
         let mut push = DriverStrategyOrders::default();
         push.stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::Push);
+            .insert(1, super::super::orders::StintFuelTarget::Push.into());
 
         // Bono starts (Auto) or proposes (Propose) a save, then the pilot orders Push. The search
         // keeps publishing the save, but Bono already made the case for it.
@@ -7539,9 +7539,9 @@ mod tests {
             ..DriverStrategyOrders::default()
         };
         let cleared = DriverStrategyOrders::default();
-        let with_target = |target| {
+        let with_target = |target: StintFuelTarget| {
             let mut orders = DriverStrategyOrders::default();
-            orders.stint_fuel.insert(1, target);
+            orders.stint_fuel.insert(1, target.into());
             orders
         };
         let push = with_target(StintFuelTarget::Push);

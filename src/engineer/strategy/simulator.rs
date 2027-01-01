@@ -3120,19 +3120,20 @@ fn step_class_lap(
             _ => {
                 let computed = if stint == env.root_stint {
                     remaining_laps <= laps_of_with_margin(load_hint * 1.15, base, push_margin)
-                } else if let Some(
-                    final_target @ (StintFuelTarget::SavePct(_) | StintFuelTarget::TargetBurn(_)),
-                ) = env.orders.final_stint_fuel
+                } else if let Some(final_sched) = &env.orders.final_stint_fuel
+                    && final_sched.has_explicit_saving_from(1, 1)
                 {
-                    let eff_burn = orders::effective_burn(final_target, base)
+                    let (total_burn, final_lap_burn) =
+                        final_sched.integrate_burn(1, remaining_laps.max(1) as u32, base);
+                    let avg_burn = (total_burn / remaining_laps.max(1) as f64)
                         .min(base)
                         .max(base * 0.5);
                     let final_margin = LapContext::clamp_fuel_margin(
                         env.orders.fuel_margin_laps,
                         car.tank,
-                        eff_burn,
+                        final_lap_burn.min(base).max(base * 0.5),
                     );
-                    remaining_laps <= laps_of_with_margin(car.tank, eff_burn, final_margin)
+                    remaining_laps <= laps_of_with_margin(car.tank, avg_burn, final_margin)
                 } else {
                     remaining_laps <= laps_of_with_margin(car.tank, base, push_margin)
                 };
@@ -7228,9 +7229,9 @@ pub(super) mod tests {
         let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
             .with_fuel_profile(Some(profile));
         let mut plan = StintFuelPlan::new();
-        plan.by_stint.insert(1, 6.0);
-        plan.by_stint.insert(2, 6.0);
-        plan.by_stint.insert(3, 0.0);
+        plan.by_stint.insert(1, 6.0.into());
+        plan.by_stint.insert(2, 6.0.into());
+        plan.by_stint.insert(3, 0.0.into());
         let save_move = Move::StayOutSave {
             goal: SaveGoal::CutStopAcrossRace,
             plan,
@@ -7277,8 +7278,8 @@ pub(super) mod tests {
         }
         let cal = calibration_from(&pool, 0.0, &[medium()]);
         let mut plan = StintFuelPlan::new();
-        plan.by_stint.insert(1, 5.0);
-        plan.by_stint.insert(2, 5.0);
+        plan.by_stint.insert(1, 5.0.into());
+        plan.by_stint.insert(2, 5.0.into());
         // 10 laps left after boxing: full tank (100 L) easily covers 10 laps at push burn (5 L/lap).
         let car = CarSimState {
             laps: 10,
@@ -7372,8 +7373,8 @@ pub(super) mod tests {
             our_fitted_used_pct: [None; 4],
         };
         let orders = DriverStrategyOrders {
-            default_fuel: StintFuelTarget::Push,
-            final_stint_fuel: Some(StintFuelTarget::SavePct(5.0)),
+            default_fuel: StintFuelTarget::Push.into(),
+            final_stint_fuel: Some(StintFuelTarget::SavePct(5.0).into()),
             ..DriverStrategyOrders::default()
         };
         let dry_model = never_rains();
@@ -7425,7 +7426,9 @@ pub(super) mod tests {
             our_fitted_used_pct: [None; 4],
         };
         let mut orders = DriverStrategyOrders::default();
-        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(5.0));
+        orders
+            .stint_fuel
+            .insert(1, StintFuelTarget::SavePct(5.0).into());
         let dry_model = never_rains();
         let forecast = dry_forecast();
         let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
@@ -7476,8 +7479,8 @@ pub(super) mod tests {
             our_fitted_used_pct: [None; 4],
         };
         let orders = DriverStrategyOrders {
-            default_fuel: StintFuelTarget::Push,
-            final_stint_fuel: Some(StintFuelTarget::SavePct(5.0)),
+            default_fuel: StintFuelTarget::Push.into(),
+            final_stint_fuel: Some(StintFuelTarget::SavePct(5.0).into()),
             ..DriverStrategyOrders::default()
         };
         let dry_model = never_rains();

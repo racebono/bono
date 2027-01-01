@@ -1863,6 +1863,10 @@ impl Followed {
                 .and_then(|c| c.i("pit_stops"))
                 .unwrap_or(0)
                 .max(0) as u32,
+            our_stint_start_lap: our
+                .and_then(|c| c.i("stint_start_lap"))
+                .unwrap_or(1)
+                .max(1) as u32,
             our_in_pit_lane: our.is_some_and(|c| c.b("in_pit_lane")),
             our_live_level: our
                 .and_then(|c| match uses_energy {
@@ -2904,7 +2908,8 @@ pub(crate) fn call_boxes_now(call: &str) -> bool {
 fn stint_plan_text(plan: &crate::engineer::strategy::StintFuelPlan) -> String {
     plan.by_stint
         .iter()
-        .map(|(&stint, &pct)| {
+        .map(|(&stint, sched)| {
+            let pct = sched.save_pct_at(1, 1);
             if pct > 0.05 {
                 format!("stint {stint}: -{pct:.1}%")
             } else {

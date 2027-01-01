@@ -3593,11 +3593,11 @@ fn benchmark_pr1_controller_recordings() {
             ..DriverStrategyOrders::default()
         });
         let snap_push = run_orders(DriverStrategyOrders {
-            stint_fuel: BTreeMap::from([(1, StintFuelTarget::Push)]),
+            stint_fuel: BTreeMap::from([(1, StintFuelTarget::Push.into())]),
             ..DriverStrategyOrders::default()
         });
         let snap_save = run_orders(DriverStrategyOrders {
-            stint_fuel: BTreeMap::from([(1, StintFuelTarget::SavePct(6.0))]),
+            stint_fuel: BTreeMap::from([(1, StintFuelTarget::SavePct(6.0).into())]),
             ..DriverStrategyOrders::default()
         });
         let tight_stop = snap_tight.plans[0].follows.as_ref().map(|f| f.lap_median);
@@ -4050,7 +4050,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                 .or_else(|| latest_profile.clone());
 
             let push_orders = DriverStrategyOrders {
-                default_fuel: StintFuelTarget::Push,
+                default_fuel: StintFuelTarget::Push.into(),
                 ..DriverStrategyOrders::default()
             };
             let Ok(sess_pr1_base) =
@@ -4276,7 +4276,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                         auto_save_adopted = false;
                     }
                     ControllerEvent::BackoffStintToPush { stint } => {
-                        orders.stint_fuel.insert(stint, StintFuelTarget::Push);
+                        orders.stint_fuel.insert(stint, StintFuelTarget::Push.into());
                         auto_save_adopted = false;
                         row.backoff_lap = Some(current_lap);
                         if row

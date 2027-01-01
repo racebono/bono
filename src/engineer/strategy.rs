@@ -50,11 +50,198 @@ impl SaveGoal {
     }
 }
 
+/// One lap-bounded saving phase inside a stint plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SavePhase {
+    pub save_pct: f64,
+    pub bound: Option<orders::PhaseBound>,
+}
+
+/// Per-stint saving schedule carried by search moves: either a constant `save_pct` or ordered
+/// lap-bounded phases.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StintSaveSchedule {
+    Constant(f64),
+    Phases(Vec<SavePhase>),
+}
+
+impl From<f64> for StintSaveSchedule {
+    fn from(save_pct: f64) -> Self {
+        Self::constant(save_pct)
+    }
+}
+
+impl StintSaveSchedule {
+    pub fn constant(save_pct: f64) -> Self {
+        let clamped = if save_pct.is_finite() {
+            save_pct.clamp(0.0, 95.0)
+        } else {
+            0.0
+        };
+        Self::Constant(clamped)
+    }
+
+    pub fn phases(mut phases: Vec<SavePhase>) -> Self {
+        for p in &mut phases {
+            p.save_pct = if p.save_pct.is_finite() {
+                p.save_pct.clamp(0.0, 95.0)
+            } else {
+                0.0
+            };
+        }
+        if phases.is_empty() {
+            return Self::Constant(0.0);
+        }
+        if phases.len() == 1 && phases[0].bound.is_none() {
+            return Self::Constant(phases[0].save_pct);
+        }
+        Self::Phases(phases)
+    }
+
+    pub fn save_pct_at(&self, race_lap: u32, stint_lap: u32) -> f64 {
+        match self {
+            Self::Constant(v) => v.clamp(0.0, 95.0),
+            Self::Phases(phases) => {
+                let mut stint_end: u32 = 0;
+                for phase in phases {
+                    match phase.bound {
+                        Some(orders::PhaseBound::UntilRaceLap(end)) => {
+                            if race_lap < end {
+                                return phase.save_pct.clamp(0.0, 95.0);
+                            }
+                        }
+                        Some(orders::PhaseBound::StintLaps(dur)) => {
+                            stint_end = stint_end.saturating_add(dur);
+                            if stint_lap <= stint_end {
+                                return phase.save_pct.clamp(0.0, 95.0);
+                            }
+                        }
+                        None => return phase.save_pct.clamp(0.0, 95.0),
+                    }
+                }
+                phases.last().map_or(0.0, |p| p.save_pct.clamp(0.0, 95.0))
+            }
+        }
+    }
+
+    pub fn max_save_pct(&self) -> f64 {
+        match self {
+            Self::Constant(v) => if v.is_finite() && *v > 0.0 { *v } else { 0.0 },
+            Self::Phases(phases) => phases
+                .iter()
+                .map(|p| if p.save_pct.is_finite() && p.save_pct > 0.0 { p.save_pct } else { 0.0 })
+                .fold(0.0, f64::max),
+        }
+    }
+
+    pub fn is_multi_phase(&self) -> bool {
+        matches!(self, Self::Phases(p) if p.len() > 1)
+    }
+
+    pub fn has_any_saving(&self) -> bool {
+        self.max_save_pct() > 1e-3
+    }
+
+    /// Returns `(start_lap_if_upcoming, save_pct)` for the active or first upcoming saving phase
+    /// from `(race_lap, stint_lap)`. When already in a saving phase, returns `Some((None, pct))`.
+    pub fn first_saving_phase(
+        &self,
+        race_lap: u32,
+        stint_lap: u32,
+        stint_start_lap: u32,
+    ) -> Option<(Option<u32>, f64)> {
+        match self {
+            Self::Constant(v) => (*v > 1e-3).then_some((None, *v)),
+            Self::Phases(phases) => {
+                let mut stint_end: u32 = 0;
+                let mut active_idx = phases.len().saturating_sub(1);
+                let mut active_end_lap: Option<u32> = None;
+                for (idx, phase) in phases.iter().enumerate() {
+                    match phase.bound {
+                        Some(orders::PhaseBound::UntilRaceLap(end)) => {
+                            if race_lap < end {
+                                active_idx = idx;
+                                active_end_lap = Some(end);
+                                break;
+                            }
+                        }
+                        Some(orders::PhaseBound::StintLaps(dur)) => {
+                            stint_end = stint_end.saturating_add(dur);
+                            if stint_lap <= stint_end {
+                                active_idx = idx;
+                                active_end_lap = Some(stint_start_lap.max(1).saturating_add(stint_end));
+                                break;
+                            }
+                        }
+                        None => {
+                            active_idx = idx;
+                            active_end_lap = None;
+                            break;
+                        }
+                    }
+                }
+                if phases[active_idx].save_pct > 1e-3 {
+                    return Some((None, phases[active_idx].save_pct));
+                }
+                let mut boundary = active_end_lap;
+                for phase in &phases[active_idx + 1..] {
+                    if phase.save_pct > 1e-3 {
+                        return Some((boundary, phase.save_pct));
+                    }
+                    boundary = match phase.bound {
+                        Some(orders::PhaseBound::UntilRaceLap(end)) => Some(end),
+                        Some(orders::PhaseBound::StintLaps(dur)) => {
+                            boundary.map(|b| b.saturating_add(dur))
+                        }
+                        None => None,
+                    };
+                }
+                None
+            }
+        }
+    }
+
+    /// Returns `(next_race_lap, next_save_pct)` for the phase immediately after the active one.
+    pub fn next_transition_lap(
+        &self,
+        race_lap: u32,
+        stint_lap: u32,
+        stint_start_lap: u32,
+    ) -> Option<(u32, f64)> {
+        let Self::Phases(phases) = self else {
+            return None;
+        };
+        let mut stint_end: u32 = 0;
+        for (idx, phase) in phases.iter().enumerate() {
+            match phase.bound {
+                Some(orders::PhaseBound::UntilRaceLap(end)) => {
+                    if race_lap < end {
+                        return phases.get(idx + 1).map(|next| (end, next.save_pct));
+                    }
+                }
+                Some(orders::PhaseBound::StintLaps(dur)) => {
+                    stint_end = stint_end.saturating_add(dur);
+                    if stint_lap <= stint_end {
+                        let next_lap = stint_start_lap.max(1).saturating_add(stint_end);
+                        return phases.get(idx + 1).map(|next| (next_lap, next.save_pct));
+                    }
+                }
+                None => return None,
+            }
+        }
+        None
+    }
+}
+
 /// Planned per-stint fuel/VE saving schedule across the current and remaining race stints.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StintFuelPlan {
-    /// 1-based race stint number -> planned saving percentage (`0.0..=100.0`, `0.0` = push).
-    pub by_stint: BTreeMap<u32, f64>,
+    /// 1-based race stint number -> planned saving schedule (`0.0..=95.0`, `0.0` = push).
+    pub by_stint: BTreeMap<u32, StintSaveSchedule>,
+    /// True for `Auto` stop-cutting moves (`SkipFinalSplash`, `CutStopAcrossRace`) that drop to
+    /// flat-out push once remaining stints are covered at push burn (+ banked margin). False for
+    /// `BridgeToEvent` and explicit `DriverOrder`.
+    pub stop_saving_when_banked: bool,
 }
 
 impl StintFuelPlan {
@@ -64,20 +251,57 @@ impl StintFuelPlan {
 
     pub fn single_stint(stint: u32, save_pct: f64) -> Self {
         let mut by_stint = BTreeMap::new();
-        by_stint.insert(stint, save_pct.clamp(0.0, 95.0));
-        Self { by_stint }
+        by_stint.insert(stint, StintSaveSchedule::constant(save_pct));
+        Self {
+            by_stint,
+            stop_saving_when_banked: false,
+        }
     }
 
-    pub fn save_pct_for(&self, stint: u32) -> f64 {
+    pub fn save_pct_at(&self, stint: u32, race_lap: u32, stint_lap: u32) -> f64 {
         self.by_stint
             .get(&stint)
-            .copied()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(0.0)
+            .map_or(0.0, |s| s.save_pct_at(race_lap, stint_lap))
+    }
+
+    /// Convenience accessor for constant stints (resolves at lap 1). Prefer [`Self::save_pct_at`]
+    /// or [`Self::max_save_pct_for`] whenever lap context or peak save is relevant.
+    pub fn save_pct_for(&self, stint: u32) -> f64 {
+        self.save_pct_at(stint, 1, 1)
+    }
+
+    pub fn max_save_pct_for(&self, stint: u32) -> f64 {
+        self.by_stint
+            .get(&stint)
+            .map_or(0.0, StintSaveSchedule::max_save_pct)
+    }
+
+    pub fn is_multi_phase_in(&self, stint: u32) -> bool {
+        self.by_stint
+            .get(&stint)
+            .is_some_and(StintSaveSchedule::is_multi_phase)
+    }
+
+    pub fn has_any_saving_in(&self, stint: u32) -> bool {
+        self.by_stint
+            .get(&stint)
+            .is_some_and(StintSaveSchedule::has_any_saving)
     }
 
     pub fn has_any_saving(&self) -> bool {
-        self.by_stint.values().any(|&v| v.is_finite() && v > 1e-3)
+        self.by_stint.values().any(StintSaveSchedule::has_any_saving)
+    }
+
+    pub fn first_saving_phase(
+        &self,
+        stint: u32,
+        race_lap: u32,
+        stint_lap: u32,
+        stint_start_lap: u32,
+    ) -> Option<(Option<u32>, f64)> {
+        self.by_stint
+            .get(&stint)
+            .and_then(|s| s.first_saving_phase(race_lap, stint_lap, stint_start_lap))
     }
 }
 

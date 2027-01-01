@@ -92,6 +92,9 @@ pub struct LiveState {
     pub other_races: Vec<OtherClassRoot>,
     /// Completed pit stops of our car so far this session (1-based current stint = `our_pit_stops + 1`)
     pub our_pit_stops: u32,
+    /// 1-based race lap on which our current stint started (`1` for stint 1 / restart;
+    /// populated from `stints.start_lap` when live).
+    pub our_stint_start_lap: u32,
     /// Whether our car was in the pit lane when this live state was captured
     pub our_in_pit_lane: bool,
     /// Our car's live primary fuel (L) or virtual energy (%) level at this live state
@@ -145,9 +148,22 @@ pub enum WorkerMsg {
     Shutdown,
 }
 
+/// Live race context passed atomically into [`Handle::modify_orders`] alongside the orders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveOrderContext {
+    pub current_stint: u32,
+    pub current_lap: u32,
+    pub stint_start_lap: u32,
+    pub lap_fraction: f64,
+    pub live_damage: (u32, bool),
+}
+
 struct OrdersState {
     orders: DriverStrategyOrders,
     current_stint: u32,
+    current_lap: u32,
+    stint_start_lap: u32,
+    lap_fraction: f64,
     live_damage: (u32, bool),
 }
 
@@ -156,6 +172,9 @@ impl Default for OrdersState {
         Self {
             orders: DriverStrategyOrders::default(),
             current_stint: 1,
+            current_lap: 1,
+            stint_start_lap: 1,
+            lap_fraction: 0.0,
             live_damage: (0, false),
         }
     }
@@ -235,20 +254,24 @@ impl Handle {
     }
 
     /// Atomically reads, validates, mutates, and publishes driver strategy orders alongside the
-    /// current stint number and latest `(body_severity, parts_detached)` damage baseline. Edits a
-    /// clone first so any validation error leaves shared state untouched, then wakes the worker
-    /// with a unit [`WorkerMsg::OrdersChanged`] so stale snapshots can never overwrite newer
-    /// pit-stop, crash, or session-reset clears.
+    /// live stint/lap/damage context. Edits a clone first so any validation error leaves shared
+    /// state untouched, then wakes the worker with a unit [`WorkerMsg::OrdersChanged`] so stale
+    /// snapshots can never overwrite newer pit-stop, crash, or session-reset clears.
     pub fn modify_orders<R>(
         &self,
-        f: impl FnOnce(&mut DriverStrategyOrders, u32, (u32, bool)) -> anyhow::Result<R>,
+        f: impl FnOnce(&mut DriverStrategyOrders, LiveOrderContext) -> anyhow::Result<R>,
     ) -> anyhow::Result<R> {
         let out = {
             let mut state = lock(&self.published.orders);
-            let stint = state.current_stint;
-            let damage = state.live_damage;
+            let ctx = LiveOrderContext {
+                current_stint: state.current_stint,
+                current_lap: state.current_lap,
+                stint_start_lap: state.stint_start_lap,
+                lap_fraction: state.lap_fraction,
+                live_damage: state.live_damage,
+            };
             let mut next = state.orders.clone();
-            let out = f(&mut next, stint, damage)?;
+            let out = f(&mut next, ctx)?;
             state.orders = next;
             out
         };
@@ -280,7 +303,7 @@ impl Handle {
     }
 
     /// True when fuel saving is currently active for our car (either via adopted auto-save or an
-    /// explicit driver `TargetBurn` / `SavePct` order on the current stint).
+    /// explicit driver `TargetBurn` / `SavePct` order active on the current lap).
     pub fn fuel_saving_active(&self) -> bool {
         if self.auto_save_adopted() {
             return true;
@@ -290,10 +313,15 @@ impl Handle {
             .and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()))
             .is_some_and(super::fuel_tracker::plan_reaches_flag);
         let state = lock(&self.published.orders);
+        let stint_lap = state
+            .current_lap
+            .saturating_sub(state.stint_start_lap.max(1))
+            .saturating_add(1);
         matches!(
             state
                 .orders
-                .resolve_stint_target(state.current_stint, is_final),
+                .resolve_target_at(state.current_stint, state.current_lap, stint_lap, is_final)
+                .1,
             super::orders::StintFuelTarget::TargetBurn(_)
                 | super::orders::StintFuelTarget::SavePct(_)
         )
@@ -446,6 +474,8 @@ struct Worker {
     orders: DriverStrategyOrders,
     /// Our 1-based race stint index (`our_pit_stops + 1`)
     our_stint: u32,
+    /// 1-based race lap on which our current stint started
+    our_stint_start_lap: u32,
     /// Latest per-lap lift-and-coast physics profile from the derived thread
     fuel_profile: Option<FuelSaveProfile>,
     /// True once engine-initiated (`Auto`) saving has been adopted into `plans`
@@ -485,6 +515,7 @@ impl Worker {
             digest_dirty: false,
             orders: DriverStrategyOrders::default(),
             our_stint: 1,
+            our_stint_start_lap: 1,
             fuel_profile: None,
             auto_save_adopted: false,
             prev_advisory: None,
@@ -700,6 +731,7 @@ impl Worker {
             self.other_fitted.clear();
             self.orders = DriverStrategyOrders::default();
             self.our_stint = 1;
+            self.our_stint_start_lap = 1;
             self.fuel_profile = None;
             self.auto_save_adopted = false;
             self.prev_advisory = None;
@@ -710,6 +742,9 @@ impl Worker {
                 let mut state = lock(&self.published.orders);
                 state.orders = self.orders.clone();
                 state.current_stint = 1;
+                state.current_lap = 1;
+                state.stint_start_lap = 1;
+                state.lap_fraction = 0.0;
                 state.live_damage = (0, false);
             }
             *lock(&self.published.strategy) = None;
@@ -757,12 +792,33 @@ impl Worker {
             // Mutate `published.orders` in place under its lock so concurrent `modify_orders`
             // edits are preserved and never resurrect cleared stint/crash orders.
             let next_stint = live.our_pit_stops.saturating_add(1);
+            let live_lap = live
+                .fit
+                .cars
+                .iter()
+                .find(|c| c.is_player)
+                .map(|c| (c.laps_completed.max(0) as u32).saturating_add(1))
+                .or_else(|| {
+                    live.race
+                        .as_ref()
+                        .and_then(|r| r.cars.iter().find(|c| c.is_us).map(|c| c.laps.max(1)))
+                })
+                .unwrap_or(1);
             let damage_now = live
                 .fit
                 .live_damage
                 .as_ref()
                 .map_or((0, false), |d| (d.body_severity, d.parts_detached));
             let stint_advanced = next_stint > self.our_stint;
+            let next_stint_start_lap = if live.our_stint_start_lap > 1 {
+                live.our_stint_start_lap
+            } else if next_stint == 1 {
+                1
+            } else if stint_advanced {
+                live_lap.max(1)
+            } else {
+                self.our_stint_start_lap.max(1)
+            };
             let (orders_mutated, had_ignore_before_stop, damage_cleared, synced_orders) = {
                 let mut state = lock(&self.published.orders);
                 let mut mutated = false;
@@ -781,9 +837,13 @@ impl Worker {
                 } else {
                     self.our_stint
                 };
+                state.current_lap = live_lap;
+                state.stint_start_lap = next_stint_start_lap;
+                state.lap_fraction = live.our_lap_fraction;
                 state.live_damage = damage_now;
                 (mutated, had_ignore, dmg_cleared, state.orders.clone())
             };
+            self.our_stint_start_lap = next_stint_start_lap;
             if stint_advanced {
                 self.our_stint = next_stint;
                 orders_refit |= had_ignore_before_stop;
@@ -1566,6 +1626,7 @@ mod tests {
             race: Some(race(RaceLength::Laps { total: 16 }, dry(), cars)),
             other_races: Vec::new(),
             our_pit_stops: 0,
+            our_stint_start_lap: 1,
             our_in_pit_lane: false,
             our_live_level: 50.0,
             our_lap_fraction: 0.0,
@@ -2364,8 +2425,8 @@ mod tests {
         // Apply stint-scoped + race-scoped orders including ignore_damage_pace_loss at severity 2
         let orders = DriverStrategyOrders {
             stint_fuel: BTreeMap::from([
-                (1, StintFuelTarget::Push),
-                (2, StintFuelTarget::TargetBurn(3.3)),
+                (1, StintFuelTarget::Push.into()),
+                (2, StintFuelTarget::TargetBurn(3.3).into()),
             ]),
             fuel_margin_laps: Some(0.5),
             ignore_damage_pace_loss: Some((2, false)),
@@ -2412,7 +2473,9 @@ mod tests {
         assert!(!published_orders.orders.stint_fuel.contains_key(&1));
         assert_eq!(
             published_orders.orders.stint_fuel.get(&2),
-            Some(&StintFuelTarget::TargetBurn(3.3))
+            Some(&super::super::orders::StintFuelSchedule::Constant(
+                StintFuelTarget::TargetBurn(3.3)
+            ))
         );
         assert_eq!(published_orders.orders.stop_lap, None);
         assert_eq!(published_orders.orders.compound_preference, None);
@@ -2485,8 +2548,10 @@ mod tests {
         worker.step(inbox1);
 
         let mut orders = DriverStrategyOrders::default();
-        orders.stint_fuel.insert(1, StintFuelTarget::Push);
-        orders.stint_fuel.insert(2, StintFuelTarget::TargetBurn(3.3));
+        orders.stint_fuel.insert(1, StintFuelTarget::Push.into());
+        orders
+            .stint_fuel
+            .insert(2, StintFuelTarget::TargetBurn(3.3).into());
         lock(&published.orders).orders = orders;
         let mut inbox2 = Inbox::default();
         worker.take(WorkerMsg::OrdersChanged, &mut inbox2);
@@ -2528,7 +2593,9 @@ mod tests {
         );
         assert_eq!(
             published_orders.orders.stint_fuel.get(&2),
-            Some(&StintFuelTarget::TargetBurn(3.3)),
+            Some(&super::super::orders::StintFuelSchedule::Constant(
+                StintFuelTarget::TargetBurn(3.3)
+            )),
             "stint 2 order must survive pit exit"
         );
     }
@@ -2671,14 +2738,14 @@ mod tests {
             thread: None,
         };
         handle
-            .modify_orders(|o, _, _| {
+            .modify_orders(|o, _| {
                 o.stop_lap = Some(StopLapOrder::ExactLap(25));
                 Ok(())
             })
             .unwrap();
 
         // A failing closure that mutates `o` partway through MUST leave `published.orders` intact.
-        let err = handle.modify_orders(|o, _, _| -> anyhow::Result<()> {
+        let err = handle.modify_orders(|o, _| -> anyhow::Result<()> {
             *o = DriverStrategyOrders::default();
             anyhow::bail!("validation failed after clear_all")
         });
@@ -2907,8 +2974,8 @@ mod tests {
         {
             let mut st = lock(&published.orders);
             st.orders = DriverStrategyOrders {
-                default_fuel: StintFuelTarget::Push,
-                final_stint_fuel: Some(StintFuelTarget::SavePct(3.0)),
+                default_fuel: StintFuelTarget::Push.into(),
+                final_stint_fuel: Some(StintFuelTarget::SavePct(3.0).into()),
                 ..DriverStrategyOrders::default()
             };
             st.current_stint = 1;
@@ -3088,5 +3155,94 @@ mod tests {
             &mut inbox4,
         );
         assert!(!inbox4.new_class_stops, "Digest stops must never set new_class_stops");
+    }
+
+    #[test]
+    fn orders_state_tracks_stint_start_lap_across_pit_stop_mid_race_join_and_restart() {
+        use super::super::orders::{FuelPhase, PhaseBound, StintFuelSchedule, StintFuelTarget};
+
+        let published = Arc::new(Published::default());
+        let mut worker = Worker::new(None, SearchConfig::default(), published.clone());
+
+        // 1. Mid-race join in Stint 2 starting on lap 26 (currently on lap 28)
+        let mut join = live("race", 2500.0, false);
+        join.our_pit_stops = 1;
+        join.our_stint_start_lap = 26;
+        join.fit.cars[0].laps_completed = 27; // 1-based lap 28
+        let mut inbox = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(join),
+                wakes: vec![],
+            },
+            &mut inbox,
+        );
+        worker.step(inbox);
+        {
+            let state = lock(&published.orders);
+            assert_eq!(state.current_stint, 2);
+            assert_eq!(state.stint_start_lap, 26);
+            assert_eq!(state.current_lap, 28);
+        }
+
+        // 2. Race restart resets stint_start_lap back to 1
+        let mut restart = live("race", 10.0, false);
+        restart.our_pit_stops = 0;
+        restart.our_stint_start_lap = 1;
+        restart.fit.cars[0].laps_completed = 4; // 1-based lap 5
+        let mut inbox2 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(restart),
+                wakes: vec![],
+            },
+            &mut inbox2,
+        );
+        worker.step(inbox2);
+        {
+            let state = lock(&published.orders);
+            assert_eq!(state.current_stint, 1);
+            assert_eq!(state.stint_start_lap, 1);
+            assert_eq!(state.current_lap, 5);
+        }
+
+        // 3. Opening Push phase [Push UntilRaceLap(8), SavePct(6)] -> fuel_saving_active() is false on L5, true on L8
+        let (send, _recv) = mpsc::channel();
+        let handle = Handle {
+            send,
+            published: published.clone(),
+            thread: None,
+        };
+        handle
+            .modify_orders(|orders, ctx| {
+                assert_eq!(ctx.current_stint, 1);
+                assert_eq!(ctx.current_lap, 5);
+                assert_eq!(ctx.stint_start_lap, 1);
+                orders.stint_fuel.insert(
+                    1,
+                    StintFuelSchedule::phases(vec![
+                        FuelPhase {
+                            target: StintFuelTarget::Push,
+                            bound: Some(PhaseBound::UntilRaceLap(8)),
+                        },
+                        FuelPhase {
+                            target: StintFuelTarget::SavePct(6.0),
+                            bound: None,
+                        },
+                    ])
+                    .unwrap(),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            !handle.fuel_saving_active(),
+            "opening Push phase on L5 must report fuel_saving_active() == false"
+        );
+        lock(&published.orders).current_lap = 8;
+        assert!(
+            handle.fuel_saving_active(),
+            "saving phase on L8 must report fuel_saving_active() == true"
+        );
     }
 }

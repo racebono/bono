@@ -5,7 +5,9 @@ use super::Engineer;
 use crate::{
     engineer::strategy::{
         Compound,
-        orders::{CompoundOrder, DriverStrategyOrders, StintFuelTarget, StopLapOrder},
+        orders::{
+            CompoundOrder, DriverStrategyOrders, StintFuelSchedule, StintFuelTarget, StopLapOrder,
+        },
     },
     provider::ToolHandler,
 };
@@ -201,7 +203,8 @@ impl AdjustStrategyTool {
         let auto_save_adopted = self.tool.auto_save_adopted();
         let line = self
             .tool
-            .modify_orders(|orders, current_stint, live_damage| {
+            .modify_orders(|orders, ctx| {
+                let current_stint = ctx.current_stint;
                 let fresh_snap = strategy
                     .as_ref()
                     .filter(|s| s.root_pit_stops.saturating_add(1) == current_stint);
@@ -213,7 +216,7 @@ impl AdjustStrategyTool {
                     current_stint,
                     is_final_stint,
                     auto_save_adopted,
-                    live_damage,
+                    ctx.live_damage,
                     args,
                 )?;
                 Ok(orders.snapshot_line(current_stint))
@@ -439,7 +442,7 @@ fn apply_args(
                         if stint == current_stint {
                             current_stint_fuel_set = true;
                         }
-                        orders.stint_fuel.insert(stint, target);
+                        orders.stint_fuel.insert(stint, target.into());
                     }
                     None => {
                         if stint == current_stint {
@@ -455,21 +458,28 @@ fn apply_args(
         Patch::Unchanged => {}
         Patch::Clear => orders.final_stint_fuel = None,
         Patch::Set(arg) => {
-            orders.final_stint_fuel = parse_fuel_target(arg.mode, arg.value)?;
+            orders.final_stint_fuel =
+                parse_fuel_target(arg.mode, arg.value)?.map(StintFuelSchedule::from);
         }
     }
     match args.default_fuel {
         Patch::Unchanged => {}
-        Patch::Clear => orders.default_fuel = StintFuelTarget::default(),
+        Patch::Clear => orders.default_fuel = StintFuelSchedule::default(),
         Patch::Set(arg) => {
-            orders.default_fuel =
-                parse_fuel_target(arg.mode, arg.value)?.unwrap_or_default();
+            orders.default_fuel = parse_fuel_target(arg.mode, arg.value)?
+                .map(StintFuelSchedule::from)
+                .unwrap_or_default();
         }
     }
     let default_governs_stint = !is_final_stint || orders.final_stint_fuel.is_none();
     let race_wide_replaces_pin = (default_fuel_set && default_governs_stint)
         || (final_stint_fuel_set
-            && (is_final_stint || matches!(orders.default_fuel, StintFuelTarget::Auto { .. })));
+            && (is_final_stint
+                || matches!(
+                    orders.default_fuel,
+                    StintFuelSchedule::Constant(StintFuelTarget::Auto { .. })
+                )));
+    let bare_auto = StintFuelSchedule::Constant(StintFuelTarget::Auto { max_save_pct: None });
     match args.accept_save_plan {
         Patch::Unchanged => {
             // If race-wide default/final fuel was explicitly updated without explicitly setting
@@ -479,18 +489,14 @@ fn apply_args(
             // an older race-wide pin).
             if !current_stint_fuel_set
                 && race_wide_replaces_pin
-                && orders.stint_fuel.get(&current_stint)
-                    == Some(&StintFuelTarget::Auto { max_save_pct: None })
+                && orders.stint_fuel.get(&current_stint) == Some(&bare_auto)
             {
                 orders.stint_fuel.remove(&current_stint);
             }
         }
         Patch::Clear | Patch::Set(false) => {
             orders.accept_save_plan = false;
-            if !current_stint_fuel_set
-                && orders.stint_fuel.get(&current_stint)
-                    == Some(&StintFuelTarget::Auto { max_save_pct: None })
-            {
+            if !current_stint_fuel_set && orders.stint_fuel.get(&current_stint) == Some(&bare_auto) {
                 orders.stint_fuel.remove(&current_stint);
             }
             // Bono started the running save itself, so there is no acceptance to clear: only a
@@ -504,7 +510,7 @@ fn apply_args(
             {
                 orders
                     .stint_fuel
-                    .insert(current_stint, StintFuelTarget::Push);
+                    .insert(current_stint, StintFuelTarget::Push.into());
             }
         }
         Patch::Set(true) => {
@@ -524,9 +530,7 @@ fn apply_args(
                     StintFuelTarget::Auto { .. }
                 );
                 if !race_wide_replaces_pin && still_pinned {
-                    orders
-                        .stint_fuel
-                        .insert(current_stint, StintFuelTarget::Auto { max_save_pct: None });
+                    orders.stint_fuel.insert(current_stint, bare_auto);
                 }
             }
         }
@@ -626,10 +630,16 @@ mod tests {
         let orders = engineer.orders();
         assert_eq!(
             orders.stint_fuel.get(&1),
-            Some(&StintFuelTarget::TargetBurn(3.3))
+            Some(&StintFuelSchedule::Constant(StintFuelTarget::TargetBurn(3.3)))
         );
-        assert_eq!(orders.stint_fuel.get(&2), Some(&StintFuelTarget::Push));
-        assert_eq!(orders.final_stint_fuel, Some(StintFuelTarget::Push));
+        assert_eq!(
+            orders.stint_fuel.get(&2),
+            Some(&StintFuelSchedule::Constant(StintFuelTarget::Push))
+        );
+        assert_eq!(
+            orders.final_stint_fuel,
+            Some(StintFuelSchedule::Constant(StintFuelTarget::Push))
+        );
         assert_eq!(orders.fuel_margin_laps, Some(0.5));
         assert!(orders.ignore_damage_pace_loss.is_some());
         assert_eq!(orders.stop_lap, Some(StopLapOrder::ExactLap(29)));
@@ -682,8 +692,11 @@ mod tests {
             .await
             .expect("current-stint push should succeed");
         let mut orders = engineer.orders();
-        assert_eq!(orders.stint_fuel.get(&1), Some(&StintFuelTarget::Push));
-        assert_eq!(orders.default_fuel, StintFuelTarget::default());
+        assert_eq!(
+            orders.stint_fuel.get(&1),
+            Some(&StintFuelSchedule::Constant(StintFuelTarget::Push))
+        );
+        assert_eq!(orders.default_fuel, StintFuelSchedule::default());
         assert_eq!(orders.final_stint_fuel, None);
 
         // After pit stop into stint 2, stint 1 clears and stint 2 resolves to Auto.
@@ -716,7 +729,7 @@ mod tests {
         assert!(tool.handle(json!({ "stint_fuel": null })).await.is_err());
         assert_eq!(
             engineer.orders().stint_fuel.get(&2),
-            Some(&StintFuelTarget::SavePct(4.0)),
+            Some(&StintFuelSchedule::Constant(StintFuelTarget::SavePct(4.0))),
             "rejected stint_fuel: null must leave future stints intact"
         );
         tool.handle(json!({ "stint_fuel": [{ "mode": "clear" }] }))
@@ -726,7 +739,7 @@ mod tests {
         assert_eq!(after.stint_fuel.get(&1), None);
         assert_eq!(
             after.stint_fuel.get(&2),
-            Some(&StintFuelTarget::SavePct(4.0)),
+            Some(&StintFuelSchedule::Constant(StintFuelTarget::SavePct(4.0))),
             "current-stint clear must leave future stints intact"
         );
         assert_eq!(
@@ -1294,7 +1307,10 @@ mod tests {
 
         // Bono started the save itself, so there is no accepted plan to clear: pin Push.
         let orders = cancel(DriverStrategyOrders::default(), true, off.clone());
-        assert_eq!(orders.stint_fuel.get(&1), Some(&StintFuelTarget::Push));
+        assert_eq!(
+            orders.stint_fuel.get(&1),
+            Some(&StintFuelSchedule::Constant(StintFuelTarget::Push))
+        );
 
         // Nothing to cancel: leave the stint alone.
         let orders = cancel(DriverStrategyOrders::default(), false, off.clone());
@@ -1345,7 +1361,7 @@ mod tests {
         );
         assert_eq!(
             orders.stint_fuel.get(&1),
-            Some(&StintFuelTarget::SavePct(2.0))
+            Some(&StintFuelSchedule::Constant(StintFuelTarget::SavePct(2.0)))
         );
     }
 }

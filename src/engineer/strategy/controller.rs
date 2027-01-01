@@ -6713,7 +6713,7 @@ mod tests {
         let mut s1 = base_tick(30);
         s1.orders
             .stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0));
+            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0).into());
         let _ = ctrl.tick(&s1);
 
         // Pit stop completes into Stint 2 (stint 1 cleared by orders.on_pit_stop_finished(2)).
@@ -6758,14 +6758,14 @@ mod tests {
         let mut in_pit2 = base_tick(45);
         in_pit2.race.pit_stops = 1;
         in_pit2.race.in_pit_lane = true;
-        in_pit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push;
+        in_pit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push.into();
         let _ = ctrl.tick(&in_pit2);
 
         let mut exit2 = base_tick(46);
         exit2.race.pit_stops = 2;
         exit2.race.in_pit_lane = false;
         exit2.race.session_time_s = 4600.0;
-        exit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push;
+        exit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push.into();
         // Exercise the PIT_EXIT_BRIEF_WAIT_S fallback when no post-stop strategy snapshot arrives.
         assert!(ctrl.tick(&exit2).is_empty());
         exit2.race.session_time_s = 4600.0 + PIT_EXIT_BRIEF_WAIT_S;
@@ -7253,8 +7253,8 @@ mod tests {
         s1.race.body_damage = 2;
         s1.orders
             .stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0));
-        s1.orders.final_stint_fuel = Some(super::super::orders::StintFuelTarget::Push);
+            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0).into());
+        s1.orders.final_stint_fuel = Some(super::super::orders::StintFuelTarget::Push.into());
         let _ = ctrl.tick(&s1);
 
         // Enter pit lane at t = 3080.
@@ -7299,7 +7299,7 @@ mod tests {
         exit_no_snap.race.session_time_s = 3121.0;
         exit_no_snap.race.pit_stops = 1;
         exit_no_snap.race.in_pit_lane = false;
-        exit_no_snap.orders.final_stint_fuel = Some(super::super::orders::StintFuelTarget::Push);
+        exit_no_snap.orders.final_stint_fuel = Some(super::super::orders::StintFuelTarget::Push.into());
         let ev_no_snap = ctrl.tick(&exit_no_snap);
         assert!(
             !ev_no_snap.iter().any(|e| matches!(
@@ -7388,7 +7388,7 @@ mod tests {
         s1.race.body_damage = 2;
         s1.orders
             .stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0));
+            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0).into());
         let ev1 = ctrl.tick(&s1);
         assert!(ev1.iter().any(|e| matches!(
             e,
@@ -8856,7 +8856,7 @@ mod tests {
         let mut s1 = base_tick(28);
         s1.orders
             .stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::SavePct(3.9));
+            .insert(1, super::super::orders::StintFuelTarget::SavePct(3.9).into());
         let _ = ctrl.tick(&s1);
 
         let mut in_pit = base_tick(29);
@@ -9448,7 +9448,7 @@ mod tests {
         let mut ctrl = StrategyController::new(ProactiveThresholds::default());
         let mut orders = DriverStrategyOrders {
             accept_save_plan: true,
-            final_stint_fuel: Some(super::super::orders::StintFuelTarget::Push),
+            final_stint_fuel: Some(super::super::orders::StintFuelTarget::Push.into()),
             ..DriverStrategyOrders::default()
         };
         let mut pit_in = base_tick(28);
@@ -9674,7 +9674,7 @@ mod tests {
         // 4. Push-blocked SkipFinalSplash (final_stint_fuel = Push) must NOT emit ManageFuel.
         let mut ctrl_push = StrategyController::new(ProactiveThresholds::default());
         let push_orders = DriverStrategyOrders {
-            final_stint_fuel: Some(super::super::orders::StintFuelTarget::Push),
+            final_stint_fuel: Some(super::super::orders::StintFuelTarget::Push.into()),
             ..DriverStrategyOrders::default()
         };
         let mut pit_in_push = pit_in.clone();
@@ -9984,7 +9984,8 @@ mod tests {
         let mut exit_cap = non_final_exit(12.0, 1, 5.0);
         exit_cap.orders.default_fuel = super::super::orders::StintFuelTarget::Auto {
             max_save_pct: Some(3.0),
-        };
+        }
+        .into();
         let ev_cap = ctrl_cap.tick(&exit_cap);
         assert_eq!(brief_action(&ev_cap), push, "{ev_cap:?}");
 

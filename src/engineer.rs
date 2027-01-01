@@ -12062,6 +12062,7 @@ mod tests {
         let plan = FuelPlan::build(FuelPlanInput {
             at_s: 3000.0,
             root_lap: 30,
+            root_stint_start_lap: 1,
             root_pit_stops: 0,
             uses_energy: false,
             tank_capacity: 75.0,

@@ -1047,7 +1047,7 @@ impl SearchSession {
                         auto_slots.push((stint_no, avail, profile.s_max));
                     } else {
                         fixed_laps += laps_of_with_margin(avail, ref_burn, push_margin);
-                        plan.by_stint.insert(stint_no, 0.0);
+                        plan.by_stint.insert(stint_no, 0.0.into());
                     }
                 } else if let Some(pct) = pinned_save(stint_no, is_final) {
                     let burn = ref_burn * (1.0 - pct / 100.0);
@@ -1057,14 +1057,14 @@ impl SearchSession {
                         push_margin
                     };
                     fixed_laps += laps_of_with_margin(avail, burn, m);
-                    plan.by_stint.insert(stint_no, pct);
+                    plan.by_stint.insert(stint_no, pct.into());
                 } else {
                     let cap = resolve_cap(stint_no, is_final).unwrap_or(0.0);
                     if cap > 0.1 {
                         auto_slots.push((stint_no, avail, cap));
                     } else {
                         fixed_laps += laps_of_with_margin(avail, ref_burn, push_margin);
-                        plan.by_stint.insert(stint_no, 0.0);
+                        plan.by_stint.insert(stint_no, 0.0.into());
                     }
                 }
             }
@@ -1109,7 +1109,7 @@ impl SearchSession {
                 return None;
             }
             for (stint_no, _, cap) in auto_slots {
-                plan.by_stint.insert(stint_no, chosen.min(cap));
+                plan.by_stint.insert(stint_no, chosen.min(cap).into());
             }
             Some(plan)
         };
@@ -1136,7 +1136,7 @@ impl SearchSession {
                 let stint_no = s0 + k as u32;
                 let is_final = k + 1 == total_stints || (k == 0 && root_is_final);
                 if let Some(pct) = pinned_save(stint_no, is_final) {
-                    plan.by_stint.insert(stint_no, pct);
+                    plan.by_stint.insert(stint_no, pct.into());
                 }
             }
             if plan.save_pct_for(s0) > 0.1 {
@@ -1800,6 +1800,7 @@ impl SearchSession {
         super::fuel_plan::FuelPlan::build(super::fuel_plan::FuelPlanInput {
             at_s,
             root_lap: self.our_laps,
+            root_stint_start_lap: 1,
             root_pit_stops,
             uses_energy: self.cal.uses_energy,
             tank_capacity: us.tank,
@@ -3969,7 +3970,7 @@ mod tests {
         );
 
         let save_orders = DriverStrategyOrders {
-            stint_fuel: BTreeMap::from([(1, StintFuelTarget::SavePct(5.0))]),
+            stint_fuel: BTreeMap::from([(1, StintFuelTarget::SavePct(5.0).into())]),
             ..DriverStrategyOrders::default()
         };
         let mut save_sess = make_sess(root.clone(), cal.clone()).with_orders(save_orders, 1);
@@ -3991,7 +3992,7 @@ mod tests {
 
         // Explicit TargetBurn(2.35) also eliminates the splash stop
         let target_orders = DriverStrategyOrders {
-            stint_fuel: BTreeMap::from([(1, StintFuelTarget::TargetBurn(2.35))]),
+            stint_fuel: BTreeMap::from([(1, StintFuelTarget::TargetBurn(2.35).into())]),
             ..DriverStrategyOrders::default()
         };
         let mut target_sess = make_sess(root, cal).with_orders(target_orders, 1);
@@ -4061,7 +4062,7 @@ mod tests {
         let root_low = race(RaceLength::Laps { total: 40 }, dry(), vec![low_fuel]);
         let aggressive_save = DriverStrategyOrders {
             stop_lap: Some(StopLapOrder::ExactLap(30)),
-            stint_fuel: BTreeMap::from([(1, StintFuelTarget::SavePct(25.0))]),
+            stint_fuel: BTreeMap::from([(1, StintFuelTarget::SavePct(25.0).into())]),
             ..DriverStrategyOrders::default()
         };
         let sess_low =
@@ -4239,7 +4240,7 @@ mod tests {
         root.inventory.new_dry_left = Some(0);
         let sess = session(root, calibration(1.0), dry_forecast()).with_orders(
             DriverStrategyOrders {
-                default_fuel: StintFuelTarget::SavePct(25.0),
+                default_fuel: StintFuelTarget::SavePct(25.0).into(),
                 ..DriverStrategyOrders::default()
             },
             1,
@@ -4466,7 +4467,7 @@ mod tests {
         let mut dry_model = fitted();
         dry_model.rain.on.a = -100.0;
         let orders = DriverStrategyOrders {
-            final_stint_fuel: Some(StintFuelTarget::Push),
+            final_stint_fuel: Some(StintFuelTarget::Push.into()),
             ..DriverStrategyOrders::default()
         };
         let sess = SearchSession::new(
@@ -4553,7 +4554,7 @@ mod tests {
         let mut dry_model = fitted();
         dry_model.rain.on.a = -100.0;
         let mut orders = DriverStrategyOrders::default();
-        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.3));
+        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.3).into());
         let mut sess = SearchSession::new(
             root,
             Arc::new(cal_5l_burn()),
@@ -4728,7 +4729,7 @@ mod tests {
         let mut dry_model = fitted();
         dry_model.rain.on.a = -100.0;
         let mut orders = DriverStrategyOrders::default();
-        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.3));
+        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.3).into());
         let mut sess = SearchSession::new(
             root,
             Arc::new(cal_5l_burn()),
@@ -4785,7 +4786,7 @@ mod tests {
         let mut dry_model = fitted();
         dry_model.rain.on.a = -100.0;
         let orders = DriverStrategyOrders {
-            final_stint_fuel: Some(StintFuelTarget::SavePct(4.0)),
+            final_stint_fuel: Some(StintFuelTarget::SavePct(4.0).into()),
             ..DriverStrategyOrders::default()
         };
         let sess = SearchSession::new(
@@ -4908,7 +4909,7 @@ mod tests {
         let mut dry_model = fitted();
         dry_model.rain.on.a = -100.0;
         let orders = DriverStrategyOrders {
-            default_fuel: StintFuelTarget::Push,
+            default_fuel: StintFuelTarget::Push.into(),
             ..DriverStrategyOrders::default()
         };
         let mut sess = SearchSession::new(
@@ -5046,7 +5047,7 @@ mod tests {
         let mut dry_model = fitted();
         dry_model.rain.on.a = -100.0;
         let orders = DriverStrategyOrders {
-            final_stint_fuel: Some(StintFuelTarget::Push),
+            final_stint_fuel: Some(StintFuelTarget::Push.into()),
             ..DriverStrategyOrders::default()
         };
         let mut sess = SearchSession::new(
@@ -5098,7 +5099,7 @@ mod tests {
         let mut dry_model = fitted();
         dry_model.rain.on.a = -100.0;
         let orders = DriverStrategyOrders {
-            final_stint_fuel: Some(StintFuelTarget::Push),
+            final_stint_fuel: Some(StintFuelTarget::Push.into()),
             ..DriverStrategyOrders::default()
         };
         let sess = SearchSession::new(
@@ -5386,7 +5387,7 @@ mod tests {
             accept_save_plan: true,
             ..DriverStrategyOrders::default()
         };
-        push_override.stint_fuel.insert(1, StintFuelTarget::Push);
+        push_override.stint_fuel.insert(1, StintFuelTarget::Push.into());
         let sess_push = SearchSession::new(
             root,
             Arc::new(cal_5l_burn()),

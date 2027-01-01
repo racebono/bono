@@ -343,7 +343,7 @@ impl Engineer {
 
     pub fn modify_orders<R>(
         &self,
-        f: impl FnOnce(&mut DriverStrategyOrders, u32, (u32, bool)) -> anyhow::Result<R>,
+        f: impl FnOnce(&mut DriverStrategyOrders, worker::LiveOrderContext) -> anyhow::Result<R>,
     ) -> anyhow::Result<R> {
         let Some(strategy) = &self.inner.shared.strategy else {
             anyhow::bail!("strategy orders are only available when the strategy engine is running");
@@ -394,7 +394,7 @@ impl Engineer {
     /// Brief mutex lock + non-blocking channel send.
     pub fn call_off_save(&self) {
         if let Some(strategy) = &self.inner.shared.strategy {
-            let _ = strategy.modify_orders(|orders, _, _| {
+            let _ = strategy.modify_orders(|orders, _| {
                 orders.accept_save_plan = false;
                 Ok(())
             });
@@ -406,11 +406,11 @@ impl Engineer {
     /// and clears auto-save adoption. Brief mutex lock + non-blocking channel send.
     pub fn backoff_stint_to_push(&self, stint: u32) {
         if let Some(strategy) = &self.inner.shared.strategy {
-            let _ = strategy.modify_orders(|orders, current_stint, _| {
-                if current_stint == stint {
+            let _ = strategy.modify_orders(|orders, ctx| {
+                if ctx.current_stint == stint {
                     orders
                         .stint_fuel
-                        .insert(stint, super::strategy::orders::StintFuelTarget::Push);
+                        .insert(stint, super::strategy::orders::StintFuelTarget::Push.into());
                 }
                 Ok(())
             });
