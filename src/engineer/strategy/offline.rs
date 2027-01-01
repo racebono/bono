@@ -4116,7 +4116,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                     adv_held_for = 0;
                     adv.held_for = 0;
                 }
-            } else if !auto_save_adopted {
+            } else {
                 adv_held_goal = None;
                 adv_held_for = 0;
             }

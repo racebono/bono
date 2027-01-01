@@ -1679,16 +1679,17 @@ impl StrategyController {
                         >= super::fuel_tracker::MIN_GREEN_LAPS_INITIATE
                     && matches!(new_target, super::orders::StintFuelTarget::Auto { .. })
                     && active_save_pct.is_none();
-                let has_brief_content = !defer_push_to_advisory
-                    && (had_prev_order
-                        || new_target != super::orders::StintFuelTarget::default()
-                        || margin_laps.is_some()
-                        || advisory_skips_splash
-                        || close_rival.is_some()
-                        || active_save_pct.is_some());
-                // One root isn't enough for `FuelSaveTracker` to offer the save, so keep the brief
-                // until the next root confirms the save or releases the brief.
+                let would_have_brief_content = had_prev_order
+                    || new_target != super::orders::StintFuelTarget::default()
+                    || margin_laps.is_some()
+                    || advisory_skips_splash
+                    || close_rival.is_some()
+                    || active_save_pct.is_some();
+                let has_brief_content = !defer_push_to_advisory && would_have_brief_content;
+                // One root isn't enough for `FuelSaveTracker` to offer the save, so keep a
+                // non-empty brief until the next root confirms the save or releases the brief.
                 let awaiting_confirmation = defer_push_to_advisory
+                    && would_have_brief_content
                     && winning_advisory
                         .is_some_and(|p| p.held_for < super::fuel_tracker::MIN_RESTARTS_INITIATE);
                 // Otherwise always consume the pending pit-exit brief once hold conditions pass
@@ -10069,5 +10070,29 @@ mod tests {
         ctrl_early.clean_green_laps_completed = 1;
         let ev_early = ctrl_early.tick(&non_final_exit(12.0, 1, 5.0));
         assert_eq!(brief_action(&ev_early), push, "{ev_early:?}");
+
+        // 15. An empty non-final pit-exit brief (no previous order, Auto, no margin, no rival)
+        //     must be consumed right away even if a held_for == 1 save advisory is present, so a
+        //     rival closing within 5 s a lap later cannot trigger a stale "Pit exit: free to push".
+        let mut ctrl_empty = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_empty.tick(&pit_in);
+        ctrl_empty.clean_green_laps_completed = 20;
+        let mut empty_exit = non_final_exit(12.0, 1, 5.0);
+        empty_exit.close_rival_ahead = None;
+        empty_exit.close_rival_behind = None;
+        let ev_empty = ctrl_empty.tick(&empty_exit);
+        assert_eq!(brief_action(&ev_empty), None, "{ev_empty:?}");
+        let mut next_lap = non_final_exit(0.0, 0, 5.0);
+        next_lap.race.lap = 31;
+        next_lap.race.session_time_s = 3220.0;
+        next_lap.strategy.as_mut().unwrap().at_s = 3220.0;
+        next_lap.strategy.as_mut().unwrap().advisory_save = None;
+        next_lap.close_rival_ahead = Some(("Rival".into(), 2.5));
+        let ev_later = ctrl_empty.tick(&next_lap);
+        assert_eq!(
+            brief_action(&ev_later),
+            None,
+            "stale empty pit-exit brief must not fire a lap later when a rival closes: {ev_later:?}"
+        );
     }
 }
