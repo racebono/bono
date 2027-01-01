@@ -61,6 +61,20 @@ pub(crate) const UNKNOWN_TANK_L: f64 = 100.0;
 const ENERGY_STEP_PCT: f64 = 100.0 / 255.0;
 /// The least spread of the fuel a stop adds (L), so a stop of no stationary time still weighs
 const MIN_FILL_SD_L: f64 = 1.0;
+/// Cross-class prior spread on refuel rate (L/s) before same-class stops are observed;
+/// per-stop observation spread stays on the shipped prior (`p.refuel_rate_sd_l_per_s`).
+const REFUEL_RATE_PRIOR_SD_L_PER_S: f64 = 0.25;
+/// Cross-class prior spread on a 4-tyre change (s) before same-class stops are observed;
+/// per-stop observation spread stays on the shipped prior (`tyre_change_sd_s`).
+const TYRE_CHANGE_PRIOR_SD_S: f64 = 4.5;
+/// Prior probability that a non-repair rival stop targets a full tank (`room`) rather than an
+/// arbitrary partial/splash fill in `[0, room]`.
+const FULL_FILL_PRIOR_WEIGHT: f64 = 0.65;
+/// Minimum stationary duration (s) for a `repaired = true` stop to use the upper-weighted
+/// post-repair fuel prior instead of a uniform `[0, cap]` reset.
+const REPAIR_FUEL_PRIOR_MIN_STOP_S: f64 = 20.0;
+/// Post-repair fuel prior spread as a fraction of tank capacity (centred on a full tank).
+const REPAIR_FUEL_SD: f64 = 0.30;
 /// Shorter refuels don't give a rate
 const MIN_FILL_TIME_S: f64 = 1.0;
 /// A stop's pace reference: the car's clean laps within this many laps of it
@@ -652,15 +666,17 @@ impl LapPool {
                 .filter(|rate| rate.is_finite() && *rate > 0.0)
                 .collect()
         };
-        let refuel_rate = shrink(
+        let (refuel_rate, refuel_rate_pred_sd) = shrink_estimate(
             p.refuel_rate_l_per_s,
-            p.refuel_rate_sd_l_per_s,
+            REFUEL_RATE_PRIOR_SD_L_PER_S,
             &rate_of(|stop| stop.fuel_added_l),
             p.refuel_rate_sd_l_per_s,
         );
-        let energy_rate = shrink(
+        let energy_prior_sd =
+            p.energy_rate_pct_per_s * REFUEL_RATE_PRIOR_SD_L_PER_S / p.refuel_rate_l_per_s.max(1e-6);
+        let (energy_rate, _energy_rate_pred_sd) = shrink_estimate(
             p.energy_rate_pct_per_s,
-            energy_sd,
+            energy_prior_sd,
             &rate_of(|stop| stop.energy_added_pct),
             energy_sd,
         );
@@ -684,16 +700,18 @@ impl LapPool {
                 Some((stationary - fill_time) * 4.0 / corners as f64).filter(|t| *t > 0.0)
             })
             .collect();
+        let (tyre_change_mean_s, tyre_change_pred_sd_s) =
+            shrink_estimate(tyre_change_s, TYRE_CHANGE_PRIOR_SD_S, &tyres, tyre_change_sd_s);
 
         PitCosts {
             lane_loss_s,
             lane_loss_sd_s,
             lane_loss_same_class_stops: same_lane.len() as u32,
             refuel_rate_l_per_s: refuel_rate,
-            refuel_rate_sd_l_per_s: p.refuel_rate_sd_l_per_s,
+            refuel_rate_sd_l_per_s: refuel_rate_pred_sd,
             energy_rate_pct_per_s: energy_rate,
-            tyre_change_s: shrink(tyre_change_s, tyre_change_sd_s, &tyres, tyre_change_sd_s),
-            tyre_change_sd_s,
+            tyre_change_s: tyre_change_mean_s,
+            tyre_change_sd_s: tyre_change_pred_sd_s,
             tyres_after_fuel,
             repair_s_per_severity: p.repair_s_per_severity,
             min_stop_s,
@@ -1023,6 +1041,7 @@ fn hidden_fuel(
     let followed_from = stops.len().saturating_sub(MAX_FOLLOWED_STOPS);
     let mut origin = seen_from;
     let mut origin_unread = false;
+    let mut origin_stop: Option<&PitStopRecord> = None;
     for (i, stop) in stops.iter().enumerate() {
         if stop.lap <= origin {
             continue;
@@ -1031,13 +1050,22 @@ fn hidden_fuel(
         if i < followed_from || unread {
             origin = stop.lap;
             origin_unread = unread;
+            origin_stop = Some(*stop);
         }
     }
-    // Only the session's start has a fuel to go by. Elsewhere the fuel starts uniform, but it's
-    // only a lack of data when Bono joined late or the origin's stop couldn't be read: moving
-    // past old stops just keeps the grid small
+    // Only the session's start has a fuel to go by. Long repair stops (stationary >= 20 s)
+    // typically refuel alongside repairs, so use an upper-weighted full-tank prior while keeping
+    // `from_unknown = true` so low confidence is still flagged. Elsewhere the fuel starts uniform.
     let from_start = origin == 0;
     let from_unknown = seen_from > 0 || origin_unread;
+    let repair_prior = origin_stop.and_then(|stop| {
+        (stop.repaired == Some(true)
+            && stationary(stop).is_some_and(|s| s >= REPAIR_FUEL_PRIOR_MIN_STOP_S))
+        .then_some(Estimate {
+            mean: cap,
+            sd: REPAIR_FUEL_SD * cap,
+        })
+    });
     let mut capped = Vec::new();
     let mut stint_start = seen_from;
     for stop in stops
@@ -1067,6 +1095,8 @@ fn hidden_fuel(
         for f in grid(0.0, cap, FUEL_STEPS) {
             let start_weight = if from_start {
                 start_log_weight(f, cap, start)
+            } else if let Some(prior) = repair_prior {
+                start_log_weight(f, cap, prior)
             } else {
                 0.0
             };
@@ -1175,30 +1205,68 @@ fn start_log_weight(f: f64, cap: f64, start: Estimate) -> f64 {
 }
 
 /// Reads a fuel car's stop, given the fuel it came in with (`before`) and whether it changed
-/// tyres. The time left after the tyres (when they go on after refuelling) went on fuel at the
-/// refuel rate, up to the tank. Its stationary time is likely when changing tyres took about
-/// `tyre_change_s`, and when the fill fits the room in its tank: a car doesn't stand there longer
-/// than its tank takes to fill. With tyres fitted during refuelling, the fill takes the whole stop
+/// tyres, via a two-component generative mixture over fuel added:
+/// - Component 1 (`FULL_FILL_PRIOR_WEIGHT`): driver targets a full tank (`room`), so observed
+///   fuel added is `Normal(room, sd)`.
+/// - Component 2 (`1 - FULL_FILL_PRIOR_WEIGHT`): driver targets a partial/splash fill
+///   `u ~ Uniform(0, room)` convolved with `Normal(0, sd)`.
+///
+/// When `changed && costs.tyres_after_fuel`, tyre-change timing uncertainty (`tyre_change_sd_s`)
+/// propagates directly into `sd`.
 fn fill(stationary: f64, before: f64, cap: f64, changed: bool, costs: &PitCosts) -> Fill {
-    let mut log_likelihood = 0.0;
-    let mut fuel_time = stationary;
-    if changed {
-        log_likelihood += log_phi((stationary - costs.tyre_change_s) / costs.tyre_change_sd_s);
-        if costs.tyres_after_fuel {
-            fuel_time -= costs.tyre_change_s;
-        }
+    let ll_tyre = if changed {
+        log_phi((stationary - costs.tyre_change_s) / costs.tyre_change_sd_s.max(1e-6))
+    } else {
+        0.0
+    };
+    let fuel_time = if changed && costs.tyres_after_fuel {
+        stationary - costs.tyre_change_s
+    } else {
+        stationary
+    };
+    let rate = costs.refuel_rate_l_per_s.max(1e-6);
+    let ft_pos = fuel_time.max(0.0);
+    let added_obs = fuel_time * rate;
+    let var_rate = (ft_pos * costs.refuel_rate_sd_l_per_s).powi(2);
+    let var_tyre = if changed && costs.tyres_after_fuel {
+        (costs.tyre_change_sd_s * rate).powi(2)
+    } else {
+        0.0
+    };
+    let sd = (var_rate + var_tyre).sqrt().max(MIN_FILL_SD_L);
+    let room = (cap - before).max(0.0);
+    if room <= 1e-3 {
+        return Fill {
+            added: 0.0,
+            log_likelihood: ll_tyre + log_phi(-added_obs / sd),
+            var: 0.0,
+        };
     }
-    let fuel_time = fuel_time.max(0.0);
-    let added = fuel_time * costs.refuel_rate_l_per_s;
-    let sd = fuel_time * costs.refuel_rate_sd_l_per_s;
-    let room = cap - before;
-    log_likelihood += log_phi((room - added) / sd.max(MIN_FILL_SD_L));
-    // A tank can't overfill, so a fill just short of full can't spread further than that
-    let spread = sd.min(room - added).max(0.0);
+    let norm_const = (sd * (2.0 * std::f64::consts::PI).sqrt()).ln();
+    let log_c1 = FULL_FILL_PRIOR_WEIGHT.ln()
+        + log_normal(added_obs, Estimate { mean: room, sd })
+        - norm_const;
+    if added_obs > room + 8.0 * sd {
+        return Fill {
+            added: room,
+            log_likelihood: ll_tyre + log_c1,
+            var: 0.0,
+        };
+    }
+    let log_p_in = log_phi_diff((room - added_obs) / sd, -added_obs / sd);
+    let log_c2 = (1.0 - FULL_FILL_PRIOR_WEIGHT).ln() - room.max(MIN_FILL_SD_L).ln() + log_p_in;
+    let log_mix = logsumexp2(log_c1, log_c2);
+    let p_full_post = (log_c1 - log_mix).exp().clamp(0.0, 1.0);
+    let mu_1 = room;
+    let mu_2 = added_obs.clamp(0.0, room);
+    let spread_2 = sd.min(room - mu_2).min(mu_2).max(0.0);
+    let added = (p_full_post * mu_1 + (1.0 - p_full_post) * mu_2).clamp(0.0, room);
+    let var = p_full_post * (mu_1 - added).powi(2)
+        + (1.0 - p_full_post) * ((mu_2 - added).powi(2) + spread_2 * spread_2);
     Fill {
-        added: added.min(room).max(0.0),
-        log_likelihood,
-        var: spread * spread,
+        added,
+        log_likelihood: ll_tyre + log_mix,
+        var: var.max(0.0),
     }
 }
 
@@ -1473,6 +1541,21 @@ fn shrink(prior: f64, prior_sd: f64, observed: &[f64], observed_sd: f64) -> f64 
     (wp * prior + wo * observed.iter().sum::<f64>()) / (wp + wo * observed.len() as f64)
 }
 
+/// Normal-normal posterior mean and predictive SD for a new observation given cross-class
+/// `prior_sd` and per-observation `obs_sd`.
+fn shrink_estimate(prior_mean: f64, prior_sd: f64, observed: &[f64], obs_sd: f64) -> (f64, f64) {
+    let observed: Vec<f64> = observed.iter().copied().filter(|x| x.is_finite()).collect();
+    let (wp, wo) = (prior_sd.powi(-2), obs_sd.powi(-2));
+    let post_prec = wp + wo * observed.len() as f64;
+    let mean = if observed.is_empty() {
+        prior_mean
+    } else {
+        (wp * prior_mean + wo * observed.iter().sum::<f64>()) / post_prec
+    };
+    let pred_sd = (post_prec.recip() + obs_sd.powi(2)).sqrt();
+    (mean, pred_sd)
+}
+
 /// The weighted mean and spread of `(weight, value, variance)` points, where each point's value
 /// itself has a spread: the total variance is the values' spread about the mean plus the mean of
 /// their own variances. `None` without weight
@@ -1543,6 +1626,24 @@ fn log_sigmoid(x: f64) -> f64 {
 /// `ln Φ(z)`, the normal CDF taken as the logistic `sigmoid(1.702 z)` (off by under 0.01)
 fn log_phi(z: f64) -> f64 {
     log_sigmoid(1.702 * z)
+}
+
+/// `ln(Φ(hi) - Φ(lo))` for `hi > lo` under the logistic CDF `Φ(z) = sigmoid(1.702 z)`,
+/// exact without tail cancellation: `sigmoid(b) - sigmoid(a) = (1 - e^{-(b-a)}) * sigmoid(b) * sigmoid(-a)`.
+fn log_phi_diff(hi: f64, lo: f64) -> f64 {
+    let delta = 1.702 * (hi - lo);
+    if delta <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    (-(-delta).exp_m1()).ln() + log_phi(hi) + log_phi(-lo)
+}
+
+fn logsumexp2(a: f64, b: f64) -> f64 {
+    let top = a.max(b);
+    if top.is_infinite() {
+        return top;
+    }
+    top + ((a - top).exp() + (b - top).exp()).ln()
 }
 
 // Stage 1.3: the fits
@@ -5168,14 +5269,23 @@ mod tests {
         assert!(p > 0.05 && p < 0.95, "p {p}");
         let kept = r.fuel.now_if_tyres_kept.expect("fuel-only branch");
         let changed = r.fuel.now_if_tyres_changed.expect("tyre branch");
-        // 15 s of tyres at 1.85 L/s is ~28 L less fuel
+        // Under the two-component full/partial fill mixture, the tyre-change branch blends the
+        // partial-fill (~28 L below kept) and lower-burn full-tank interpretations, leaving a
+        // meaningful separation (> 8 L) between branches.
         let gap = kept.mean - changed.mean;
-        assert!((gap - 27.75).abs() < 5.0, "gap {gap}");
+        assert!(gap > 8.0 && gap < 33.0, "gap {gap}");
         assert!(r.fuel.now.mean > changed.mean && r.fuel.now.mean < kept.mean);
         assert_eq!((r.tyres.laps_if_changed, r.tyres.laps_if_kept), (4, 34));
 
+        // With uncalibrated cross-class tyre SD (~4.68 s), a 28-lap post-stop stint still
+        // strongly favours fuel-only (p4 < 0.15); once tyre time is calibrated, p4 < 0.05.
         let p4 = state(&states, 4).tyres.p_changed;
-        assert!(p4 < 0.05, "p4 {p4}");
+        assert!(p4 < 0.15, "p4 {p4}");
+        let mut cal_costs = shipped_costs();
+        cal_costs.tyre_change_sd_s = 1.5;
+        let cal_states = pool.infer_rival_states(&race(), "LMP2", Some(2.45), &cal_costs, &cars);
+        let p4_cal = state(&cal_states, 4).tyres.p_changed;
+        assert!(p4_cal < 0.05, "p4_cal {p4_cal}");
     }
 
     #[test]
@@ -5345,8 +5455,14 @@ mod tests {
         pool.push_stop(stop(2, 30, 30.0, "Medium", "Medium"));
 
         let costs = pool.estimate_pit_costs("Imola", "LMP2", false, None, priors);
-        // The prior's spread is one stop's, so it counts as one: (1.85 + 3 × 2.0) / 4
-        assert!((costs.refuel_rate_l_per_s - 1.9625).abs() < 1e-9);
+        // Cross-class prior SD (0.25 L/s) vs per-stop obs SD shrinks strongly toward the 3 stops at 2.0 L/s.
+        let (expected_rate, _) = shrink_estimate(
+            priors.pit.refuel_rate_l_per_s,
+            REFUEL_RATE_PRIOR_SD_L_PER_S,
+            &[2.0, 2.0, 2.0],
+            priors.pit.refuel_rate_sd_l_per_s,
+        );
+        assert!((costs.refuel_rate_l_per_s - expected_rate).abs() < 1e-9);
         // 125 + 83 + stationary - 2 × 94 - stationary = 20 s at all three Imola stops, each
         // weighed at `LANE_LOSS_OBS_SD_S` against the 30 s ± 10 s prior
         let wp = priors.pit.lane_loss_sd_s.powi(-2);
@@ -5354,7 +5470,7 @@ mod tests {
         let expected_lane = (wp * 30.0 + 3.0 * wo * 20.0) / (wp + 3.0 * wo);
         assert!((costs.lane_loss_s - expected_lane).abs() < 1e-9);
         assert_eq!(costs.lane_loss_same_class_stops, 3);
-        // 52 s less 75 L at 1.9625 L/s is 13.8 s of tyres, against the 15 s prior
+        // 52 s less 75 L at expected_rate is ~14.4 s of tyres, against the 15 s prior
         assert!(costs.tyre_change_s > 13.8 && costs.tyre_change_s < 15.0);
 
         // A tyre-only stop (no fuel added) was all tyres: 12 s
@@ -5368,7 +5484,13 @@ mod tests {
         let tyres = pool
             .estimate_pit_costs("Imola", "LMP2", false, None, priors)
             .tyre_change_s;
-        assert!((tyres - 13.5).abs() < 1e-9, "tyres {tyres}");
+        let (expected_tyres, _) = shrink_estimate(
+            priors.pit.tyre_change_s,
+            TYRE_CHANGE_PRIOR_SD_S,
+            &[12.0],
+            priors.pit.tyre_change_sd_s,
+        );
+        assert!((tyres - expected_tyres).abs() < 1e-9, "tyres {tyres}");
     }
 
     #[test]
@@ -5482,11 +5604,11 @@ mod tests {
         let r = state(&states, 2);
         assert!(!r.low_confidence);
         assert_eq!((r.tyres.p_changed, r.tyres.laps_if_changed), (1.0, 4));
-        // Each stop put back what the stint burnt, so the level it kept dates from before the
-        // replayed stops: its spread stays wide rather than a confident guess
+        // Four repeated 30 L stops matching 12 laps of burn (~30.1 L) favour repeated top-ups to a
+        // full tank (~65 L remaining after 4 laps), while keeping full confidence (`!low_confidence`).
         let fuel = r.fuel.now;
         assert!(
-            fuel.mean > 0.0 && fuel.mean < 75.0 && fuel.sd >= 10.0,
+            fuel.mean > 55.0 && fuel.mean < 75.0 && fuel.sd > 0.0,
             "{fuel:?}"
         );
     }
@@ -7907,6 +8029,209 @@ mod tests {
             "clean fixed-board LiCo laps must shrink eta downward (got {} +- {})",
             cal_shrunk.eta_mean,
             cal_shrunk.eta_sd
+        );
+    }
+
+    #[test]
+    fn estimate_pit_costs_decouples_cross_class_prior_from_obs_sd() {
+        let mut pool = LapPool::new();
+        let empty = pool.estimate_pit_costs("Imola", "LMP2", false, None, ShippedPriors::shipped());
+        assert!(
+            empty.tyre_change_sd_s > 4.0,
+            "uncalibrated tyre_change_sd_s should reflect cross-class uncertainty (> 4.0 s), got {}",
+            empty.tyre_change_sd_s
+        );
+        assert!(
+            empty.refuel_rate_sd_l_per_s > 0.20,
+            "uncalibrated refuel_rate_sd_l_per_s should reflect cross-class uncertainty (> 0.20 L/s), got {}",
+            empty.refuel_rate_sd_l_per_s
+        );
+
+        // Two fuel-only stops at ~1.705 L/s should pull refuel_rate close to 1.71 L/s and tighten pred_sd.
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            fuel_added_l: Some(68.0),
+            corners_changed: Some([false; 4]),
+            ..stop(1, 28, 40.0, "Medium", "Medium")
+        });
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            fuel_added_l: Some(68.4),
+            corners_changed: Some([false; 4]),
+            ..stop(1, 56, 40.0, "Medium", "Medium")
+        });
+        let learned =
+            pool.estimate_pit_costs("Imola", "LMP2", false, None, ShippedPriors::shipped());
+        assert!(
+            (1.69..=1.73).contains(&learned.refuel_rate_l_per_s),
+            "2 fuel-only stops at 1.705 L/s should pull refuel_rate to ~1.71, got {}",
+            learned.refuel_rate_l_per_s
+        );
+        assert!(
+            learned.refuel_rate_sd_l_per_s < 0.12,
+            "predictive SD should tighten below 0.12 L/s after 2 stops, got {}",
+            learned.refuel_rate_sd_l_per_s
+        );
+    }
+
+    #[test]
+    fn fill_two_component_mixture_distinguishes_full_tyres_fuel_only_and_splash() {
+        let costs = PitCosts {
+            lane_loss_s: 32.0,
+            lane_loss_sd_s: 2.0,
+            lane_loss_same_class_stops: 2,
+            refuel_rate_l_per_s: 1.71,
+            refuel_rate_sd_l_per_s: 0.083,
+            energy_rate_pct_per_s: 2.5,
+            tyre_change_s: 18.5,
+            tyre_change_sd_s: 4.68,
+            tyres_after_fuel: true,
+            repair_s_per_severity: 10.0,
+            min_stop_s: None,
+        };
+        let p_changed = |stationary: f64, before: f64| {
+            let f_keep = fill(stationary, before, 75.0, false, &costs);
+            let f_chg = fill(stationary, before, 75.0, true, &costs);
+            let top = f_keep.log_likelihood.max(f_chg.log_likelihood);
+            let wk = (f_keep.log_likelihood - top).exp();
+            let wc = (f_chg.log_likelihood - top).exp();
+            (wc / (wk + wc), f_keep, f_chg)
+        };
+
+        // Full-tank fuel-only (Owens 43.0 s)
+        let (p_owens, _, _) = p_changed(43.0, 2.0);
+        assert!(
+            p_owens < 0.20,
+            "43.0 s full fuel-only stop should favor kept tyres (p_changed < 0.20), got {p_owens}"
+        );
+
+        // Full-tank 4-tyres (Rabin 56.5 s): changed fill credits ~full tank (>= 71 L)
+        let (_, _, f_rabin_chg) = p_changed(56.5, 2.0);
+        assert!(
+            f_rabin_chg.added >= 71.0,
+            "56.5 s full+tyres stop should credit >= 71 L added, got {}",
+            f_rabin_chg.added
+        );
+
+        // Mid-range fuel-only (Findu 38.8 s, ~66 L room)
+        let (p_findu, _, _) = p_changed(38.8, 8.0);
+        assert!(
+            p_findu < 0.35,
+            "38.8 s fuel-only stop with 67 L room should favor kept tyres (< 0.35), got {p_findu}"
+        );
+
+        // Late short splash (10.0 s, 25 L room)
+        let (p_splash, f_splash, _) = p_changed(10.0, 50.0);
+        assert!(
+            p_splash < 0.05,
+            "10.0 s short splash should strongly reject tyre change (< 0.05), got {p_splash}"
+        );
+        assert!(
+            (f_splash.added - 17.1).abs() < 2.0,
+            "10.0 s short splash should credit ~17.1 L, got {}",
+            f_splash.added
+        );
+    }
+
+    #[test]
+    fn fill_handles_extreme_long_stop_and_zero_room_without_nan() {
+        let costs = PitCosts {
+            lane_loss_s: 32.0,
+            lane_loss_sd_s: 2.0,
+            lane_loss_same_class_stops: 1,
+            refuel_rate_l_per_s: 1.71,
+            refuel_rate_sd_l_per_s: 0.083,
+            energy_rate_pct_per_s: 2.5,
+            tyre_change_s: 18.5,
+            tyre_change_sd_s: 4.68,
+            tyres_after_fuel: true,
+            repair_s_per_severity: 10.0,
+            min_stop_s: None,
+        };
+        for changed in [false, true] {
+            let long = fill(187.9, 5.0, 75.0, changed, &costs);
+            assert!(
+                long.log_likelihood.is_finite() && long.added.is_finite() && long.var.is_finite(),
+                "187.9 s extreme stop (changed={changed}) must stay finite: added={} ll={} var={}",
+                long.added, long.log_likelihood, long.var
+            );
+            assert!(
+                (long.added - 70.0).abs() < 1e-6,
+                "187.9 s extreme stop must fill room=70 L, got {}",
+                long.added
+            );
+            let full = fill(18.5, 75.0, 75.0, changed, &costs);
+            assert!(
+                full.log_likelihood.is_finite() && full.added == 0.0 && full.var == 0.0,
+                "zero-room stop (changed={changed}) must stay finite with 0 added: added={} ll={} var={}",
+                full.added, full.log_likelihood, full.var
+            );
+        }
+        // Extreme long stop with tyres_after_fuel should still distinguish changed=true over false
+        // because 187.9 - 18.5 is closer to room than 187.9.
+        let long_keep = fill(187.9, 5.0, 75.0, false, &costs);
+        let long_chg = fill(187.9, 5.0, 75.0, true, &costs);
+        assert!(
+            long_chg.log_likelihood > long_keep.log_likelihood,
+            "extreme long stop should preserve relative likelihood ordering"
+        );
+    }
+
+    #[test]
+    fn hidden_fuel_post_repair_prior_weights_full_tank_for_long_repair_and_keeps_low_confidence() {
+        let costs = PitCosts {
+            lane_loss_s: 32.0,
+            lane_loss_sd_s: 2.0,
+            lane_loss_same_class_stops: 1,
+            refuel_rate_l_per_s: 1.71,
+            refuel_rate_sd_l_per_s: 0.083,
+            energy_rate_pct_per_s: 2.5,
+            tyre_change_s: 18.5,
+            tyre_change_sd_s: 4.68,
+            tyres_after_fuel: true,
+            repair_s_per_severity: 10.0,
+            min_stop_s: None,
+        };
+        let long_repair = PitStopRecord {
+            repaired: Some(true),
+            ..stop(7, 29, 70.2, "Medium", "Medium")
+        };
+        let hf_long = hidden_fuel(
+            &[&long_repair],
+            0,
+            29,
+            75.0,
+            Estimate { mean: 75.0, sd: 18.75 },
+            Estimate { mean: 2.60, sd: 0.10 },
+            &costs,
+        );
+        assert!(
+            hf_long.from_unknown,
+            "long repair stop must keep low_confidence / from_unknown = true"
+        );
+        assert!(
+            hf_long.fuel.now.mean >= 0.70 * 75.0,
+            "70.2 s repair stop should weight post-stop fuel toward full tank (>= 52.5 L), got {}",
+            hf_long.fuel.now.mean
+        );
+
+        let brief_repair = PitStopRecord {
+            repaired: Some(true),
+            ..stop(7, 29, 12.0, "Medium", "Medium")
+        };
+        let hf_brief = hidden_fuel(
+            &[&brief_repair],
+            0,
+            29,
+            75.0,
+            Estimate { mean: 75.0, sd: 18.75 },
+            Estimate { mean: 2.60, sd: 0.10 },
+            &costs,
+        );
+        assert!(
+            (hf_brief.fuel.now.mean - 37.5).abs() < 4.0,
+            "brief <20 s repair should keep uniform [0, cap] prior (~37.5 L), got {}",
+            hf_brief.fuel.now.mean
         );
     }
 }
