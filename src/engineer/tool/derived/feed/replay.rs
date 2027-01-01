@@ -135,7 +135,12 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
         }
     }
     laps.sort_by_key(|r| (r.vehicle_id, r.lap));
-    let mut stops = followed.new_stops(&conn, &now, Some(&stream))?;
+    let mut stops: Vec<PitStopRecord> = followed
+        .new_stops(&conn, &now, Some(&stream))?
+        .into_iter()
+        .filter(|s| s.finalized)
+        .map(|s| s.record)
+        .collect();
     stops.sort_by_key(|s| (s.lap, s.vehicle_id));
     let mut stop_fuel_l = BTreeMap::new();
     for stop in &stops {

@@ -439,7 +439,9 @@ impl Race {
                     pool.push_stop(ours);
                 }
                 Some(_) if stop.is_player => {}
-                _ => pool.push_stop(stop.clone()),
+                _ => {
+                    pool.push_stop(stop.clone());
+                }
             }
         }
         pool

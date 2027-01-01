@@ -530,9 +530,27 @@ impl LapPool {
         self.weekend.laps.insert(key, row);
     }
 
-    pub fn push_stop(&mut self, stop: PitStopRecord) {
+    /// Inserts or updates a pit stop record. Returns `true` when the stop is new or materially
+    /// changed (`repaired`, `compound_after`, `stationary_s` by > 1.5 s, or `energy_added_pct`
+    /// by > 1.5%) compared to an earlier (e.g. provisional) record at the same key.
+    pub fn push_stop(&mut self, stop: PitStopRecord) -> bool {
         let key = (stop.session.clone(), stop.vehicle_id, stop.lap);
+        let shifted = |a: Option<f64>, b: Option<f64>, tol: f64| match (a, b) {
+            (Some(x), Some(y)) => (x - y).abs() > tol,
+            (None, None) => false,
+            _ => true,
+        };
+        let material = match self.weekend.stops.get(&key) {
+            None => true,
+            Some(prev) => {
+                prev.repaired != stop.repaired
+                    || prev.compound_after != stop.compound_after
+                    || shifted(prev.stationary_s, stop.stationary_s, 1.5)
+                    || shifted(prev.energy_added_pct, stop.energy_added_pct, 1.5)
+            }
+        };
         self.weekend.stops.insert(key, stop);
+        material
     }
 
     pub fn ingest_digest(&mut self, digest: LapDigest) {

@@ -157,7 +157,7 @@ pub struct CarSimState {
     /// in the pit lane at root), the race time (s) when its deferred out-lap leaves pit exit
     pub pending_outlap_s: Option<f64>,
     pub laps: u32,
-    /// Active fuel/VE saving schedule & per-lap cost (`is_us` only; rivals always `None`).
+    /// Active fuel/VE saving schedule & per-lap cost (`is_us` full schedules; rivals final-stint stretch).
     pub active_save: Option<ActiveSave>,
 }
 
@@ -831,6 +831,11 @@ fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> StopTerms 
         return StopTerms::Forced;
     }
     if !ctx.pit_window_open {
+        return StopTerms::Out;
+    }
+    // Issue #394: never roll an optional stop (including cover) into the final lap; forced stops
+    // (fuel exhaustion, owed compound, root pit request) already returned `Forced` above.
+    if options.laps <= 1 {
         return StopTerms::Out;
     }
     // A tank running down is no reason to stop when it reaches the flag
@@ -2925,6 +2930,49 @@ impl<'a> Simulator<'a> {
     }
 }
 
+/// Maximum final-stint fuel/VE stretch (%) simulated rivals may use to skip a late splash.
+const RIVAL_MAX_STRETCH_SAVE_PCT: f64 = 4.0;
+/// Fallback LiCo lap-time penalty (s per % saved) for stretching rivals when `fuel_profile` is absent.
+const RIVAL_FALLBACK_SAVE_COST_S_PER_PCT: f64 = 0.06;
+
+/// Applies a modest final-stint fuel/VE stretch (`<= RIVAL_MAX_STRETCH_SAVE_PCT`) to a simulated
+/// rival when that avoids a late splash-and-dash, resetting to unstretched `base_burn` otherwise.
+fn apply_rival_stretch(
+    car: &mut CarSimState,
+    base_burn: f64,
+    laps_left: usize,
+    is_root_lap: bool,
+    fuel_profile: Option<&FuelSaveProfile>,
+    eta: f64,
+) {
+    car.burn_per_lap = base_burn;
+    car.active_save = None;
+    if car.is_us
+        || laps_left == 0
+        || car.heavy_damage
+        || car.parts_detached
+        || car.owes()
+        || (is_root_lap && car.pit_requested)
+    {
+        return;
+    }
+    if let Some(pct) = required_save_pct_for_laps(car.fuel, base_burn, laps_left, FUEL_MARGIN_LAPS)
+        && pct > 1e-3
+        && pct <= RIVAL_MAX_STRETCH_SAVE_PCT
+    {
+        car.burn_per_lap = base_burn * (1.0 - pct / 100.0);
+        let lap_cost_s = match fuel_profile {
+            Some(p) if p.s_max > 1e-4 => profile_lap_cost(Some(p), pct, eta),
+            _ => pct * RIVAL_FALLBACK_SAVE_COST_S_PER_PCT,
+        };
+        car.active_save = Some(ActiveSave {
+            plan: StintFuelPlan::new(),
+            save_pct: pct,
+            lap_cost_s,
+        });
+    }
+}
+
 /// Runs one chronological wave for a single class — either our class (with `our_id: Some` and
 /// `other_tracks` populated from [`RaceCache::other_tracks`]) or another active class rolled out
 /// inside [`RaceCache::start`] (`our_id: None`, `other_tracks: &[]`).
@@ -3177,6 +3225,28 @@ fn step_class_lap(
             false,
         );
     }
+    let rival_base_burn = |i: usize, vid: i64| -> f64 {
+        seed.rivals
+            .iter()
+            .find(|r| r.vehicle_id == vid)
+            .map(|r| r.burn_per_lap)
+            .unwrap_or_else(|| class_root.cars[i].burn_per_lap)
+    };
+    for (i, car) in state.cars.iter_mut().enumerate() {
+        if car.is_us || !decides(i) {
+            continue;
+        }
+        let base_burn = rival_base_burn(i, car.vehicle_id);
+        let is_root_lap = own_lap(i, car) == 0;
+        apply_rival_stretch(
+            car,
+            base_burn,
+            left[i],
+            is_root_lap,
+            env.fuel_profile.as_ref(),
+            seed.eta,
+        );
+    }
     let ctx_of = |i: usize, car: &CarSimState| LapContext {
         cal,
         draw_idx: draw,
@@ -3373,7 +3443,10 @@ fn step_class_lap(
                     }
                     _ => left[i],
                 };
-                if car.is_us && let Some(wetness) = our_wetness {
+                if !car.is_us {
+                    car.burn_per_lap = rival_base_burn(i, car.vehicle_id);
+                    car.active_save = None;
+                } else if let Some(wetness) = our_wetness {
                     let next_compound = service
                         .tyres
                         .iter()
@@ -7425,6 +7498,200 @@ pub(super) mod tests {
             (us_mid.burn_per_lap - 5.0).abs() < 0.15,
             "non-final stint 2 must NOT activate final_stint_fuel midway when remaining_laps <= tank_laps (burn={:.3})",
             us_mid.burn_per_lap
+        );
+    }
+
+    #[test]
+    fn rival_stretches_up_to_4_pct_to_skip_late_splash_and_pays_lap_cost() {
+        let cal = calibration(1.0);
+        // Rival needs 20 laps at 2.50 L/lap = 50.0 L (+ 0.05 margin = 50.125 L),
+        // starts with 48.9 L -> needs ~2.45% save (<= 4.0%) to reach flag without splashing.
+        let stretch_rival = CarSimState {
+            vehicle_id: 2,
+            is_us: false,
+            laps: 1,
+            fuel: 48.9,
+            tank: 75.0,
+            burn_per_lap: 2.50,
+            ..rival(medium())
+        };
+        // Rival needing 6.0% save (> 4.0% cap) must still pit rather than stretch.
+        let short_rival = CarSimState {
+            vehicle_id: 3,
+            is_us: false,
+            laps: 1,
+            fuel: 47.0,
+            tank: 75.0,
+            burn_per_lap: 2.50,
+            ..rival(medium())
+        };
+        let root = race(
+            RaceLength::Laps { total: 21 },
+            dry(),
+            vec![
+                CarSimState {
+                    laps: 1,
+                    fuel: 65.0,
+                    tank: 75.0,
+                    burn_per_lap: 2.50,
+                    ..us(medium())
+                },
+                stretch_rival,
+                short_rival,
+            ],
+        );
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+        let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
+            .with_fuel_profile(Some(test_fuel_profile()));
+        let s = seed(7, &cal);
+        let mut state = root.clone();
+        // Step 1 lap: stretch_rival should activate <= 4% save with positive lap_cost_s;
+        // short_rival (> 4% needed) should stay unstretched (`active_save.is_none()`).
+        sim.step_lap(&mut state, &s, &Move::StayOut, &mut KeepDefault);
+        let r2 = state.cars.iter().find(|c| c.vehicle_id == 2).unwrap();
+        let r3 = state.cars.iter().find(|c| c.vehicle_id == 3).unwrap();
+        let save2 = r2
+            .active_save
+            .as_ref()
+            .expect("rival needing ~2.5% stretch must activate active_save");
+        assert!(
+            save2.save_pct > 1.5 && save2.save_pct <= 4.0 && save2.lap_cost_s > 0.0,
+            "unexpected rival stretch: {save2:?}"
+        );
+        assert!(
+            r2.burn_per_lap < 2.50,
+            "stretching rival burn must drop below push burn, got {}",
+            r2.burn_per_lap
+        );
+        assert!(
+            r3.active_save.is_none(),
+            "rival needing > 4% stretch must not activate active_save: {:?}",
+            r3.active_save
+        );
+
+        // Full rollout: stretch_rival finishes 0 stops (no phantom splash), short_rival pits.
+        let outcome = sim.simulate_from_root(&Move::StayOut, &s, &mut KeepDefault);
+        assert!(
+            outcome.rival_first_stops.iter().all(|st| st.vehicle_id != 2),
+            "stretching rival within 4% must skip late splash, got {:?}",
+            outcome.rival_first_stops
+        );
+        assert!(
+            outcome.rival_first_stops.iter().any(|st| st.vehicle_id == 3),
+            "rival needing > 4% must still pit, got {:?}",
+            outcome.rival_first_stops
+        );
+    }
+
+    #[test]
+    fn rival_restores_push_burn_before_refill_on_early_stop() {
+        let cal = calibration(1.0);
+        // Rival starts needing ~2.5% stretch (48.9 L for 20 laps at 2.50 L/lap),
+        // BUT has heavy_damage / pit_requested on root lap so it pits immediately for ToFlag.
+        // Its post-stop refill must size against unstretched push burn (2.50 L/lap), not stretched burn.
+        let pitting_rival = CarSimState {
+            vehicle_id: 2,
+            is_us: false,
+            laps: 1,
+            fuel: 48.9,
+            tank: 75.0,
+            burn_per_lap: 2.50,
+            pit_requested: true,
+            ..rival(medium())
+        };
+        let root = race(
+            RaceLength::Laps { total: 21 },
+            dry(),
+            vec![
+                CarSimState {
+                    laps: 1,
+                    fuel: 65.0,
+                    tank: 75.0,
+                    burn_per_lap: 2.50,
+                    ..us(medium())
+                },
+                pitting_rival,
+            ],
+        );
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+        let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()]);
+        let s = seed(1, &cal);
+        let mut state = root.clone();
+        sim.step_lap(&mut state, &s, &Move::StayOut, &mut KeepDefault);
+        let r2 = state.cars.iter().find(|c| c.vehicle_id == 2).unwrap();
+        assert!(r2.pitted_this_lap);
+        // After pitting for ToFlag with 20 laps left at 2.50 L/lap + 0.05 margin = 50.125 L,
+        // minus 1 lap driven (2.50 L) -> >= 47.5 L left (unstretched burn).
+        assert!(
+            (r2.burn_per_lap - 2.50).abs() < 1e-6 && r2.active_save.is_none(),
+            "pitting rival must restore push burn before refill: burn={}, active_save={:?}",
+            r2.burn_per_lap,
+            r2.active_save
+        );
+        assert!(
+            r2.fuel >= 47.4,
+            "refill should cover 20 laps at push burn 2.50 L/lap (got {} L after outlap)",
+            r2.fuel
+        );
+    }
+
+    #[test]
+    fn rival_does_not_take_optional_cover_stop_with_one_lap_left() {
+        let cal = calibration(1.0);
+        let lookahead = SharedLookahead::compute(
+            &cal,
+            MEAN_DRAW,
+            2,
+            &never_rains(),
+            &dry_forecast(),
+            &Scenario {
+                inflow: 1.0,
+                drying: 1.0,
+                rain: 1.0,
+            },
+            &dry(),
+            1,
+            LAP_S,
+            25,
+            &[medium()],
+            &mut KeyedRng::new(0, 2, 0, RngPurpose::Lookahead),
+        );
+        let inv = TyreInventory::default();
+        let ctx = LapContext {
+            cal: &cal,
+            draw_idx: MEAN_DRAW,
+            lookahead: &lookahead,
+            remaining_laps: 1,
+            lap_idx: 5,
+            pit_window_open: true,
+            inventory: &inv,
+            our_orders: None,
+            stint_orders_active: false,
+        };
+        // Rival with plenty of fuel (10 L for 1 lap) and cover = true must NOT pit on final lap.
+        let ok_rival = CarSimState {
+            vehicle_id: 2,
+            is_us: false,
+            fuel: 10.0,
+            burn_per_lap: 2.5,
+            ..rival(medium())
+        };
+        let opts_ok = StopOptions::new(&ok_rival, ctx);
+        assert!(
+            matches!(stop_terms(&opts_ok, true, true), StopTerms::Out),
+            "issue #394: rival with fuel to flag must not roll cover stop with 1 lap left"
+        );
+        // Forced stop (empty tank on final lap) must still return Forced.
+        let dry_rival = CarSimState {
+            fuel: 1.0,
+            ..ok_rival
+        };
+        let opts_dry = StopOptions::new(&dry_rival, ctx);
+        assert!(
+            matches!(stop_terms(&opts_dry, true, true), StopTerms::Forced),
+            "forced fuel stop with 1 lap left must still return StopTerms::Forced"
         );
     }
 }

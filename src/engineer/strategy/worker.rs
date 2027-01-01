@@ -336,6 +336,11 @@ struct Inbox {
     new_rows: bool,
     /// Stops or a digest arrived: they refit at once
     new_stops: bool,
+    /// A materially new or updated live `WorkerMsg::Stops` record arrived for our active class
+    new_class_stops: bool,
+    /// Classes with materially changed live `WorkerMsg::Stops` records in this burst (checked
+    /// against `self.live` in `step` when `Stops` precedes the first `Live`)
+    changed_stop_classes: Vec<String>,
     /// We finished a lap: it refits at once, whatever else the burst kept as its wake-up
     our_lap: bool,
     /// The newest live state
@@ -568,9 +573,22 @@ impl Worker {
                 if !stops.is_empty() {
                     self.digest_dirty = true;
                 }
+                let active_class = inbox
+                    .live
+                    .as_ref()
+                    .or(self.live.as_ref())
+                    .map(|l| l.fit.class.as_str());
                 for stop in stops {
-                    *self.class_versions.entry(stop.class.clone()).or_default() += 1;
-                    self.pool.push_stop(stop);
+                    let class = stop.class.clone();
+                    *self.class_versions.entry(class.clone()).or_default() += 1;
+                    if self.pool.push_stop(stop) {
+                        if active_class == Some(class.as_str()) {
+                            inbox.new_class_stops = true;
+                        }
+                        if !inbox.changed_stop_classes.contains(&class) {
+                            inbox.changed_stop_classes.push(class);
+                        }
+                    }
                 }
                 inbox.new_rows = true;
                 inbox.new_stops = true;
@@ -868,12 +886,20 @@ impl Worker {
         }
         // A race whose first live state came without weather starts once it has some
         let start = live_came && self.search.is_none();
+        let class_stop_changed = inbox.new_class_stops
+            || self.live.as_ref().is_some_and(|live| {
+                inbox
+                    .changed_stop_classes
+                    .iter()
+                    .any(|c| c == &live.fit.class)
+            });
         // A read on a new lap of ours can come before its `LapFinished`: what it changed re-roots
         // by itself, so no query is answered on the old tyres
         let wake = (inbox.wake)
             .or(orders_reroot.then_some(WakeEvent::OrdersChanged))
             .or(start.then_some(WakeEvent::PhaseChanged))
-            .or(stops_changed.then_some(WakeEvent::LapFinished));
+            .or(stops_changed.then_some(WakeEvent::LapFinished))
+            .or(class_stop_changed.then_some(WakeEvent::LapFinished));
         if let Some(wake) = wake {
             self.reroot(wake);
         }
@@ -2972,5 +2998,95 @@ mod tests {
             !handle.fuel_saving_active(),
             "BoxNow(follows: None) on stint 1 must not trigger final_stint_fuel in Handle::fuel_saving_active()"
         );
+    }
+
+    #[test]
+    fn material_live_class_stop_triggers_reroot_while_identical_finalized_overwrite_does_not() {
+        let mut worker = Worker::new(None, SearchConfig::default(), Arc::new(Published::default()));
+        let mut inbox = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(live("race", 100.0, false)),
+                wakes: vec![],
+            },
+            &mut inbox,
+        );
+        worker.step(inbox);
+        assert!(worker.search.is_some());
+        // Advance search slightly so we can detect whether a re-root resets `races_done` back to 16
+        worker.search.as_mut().unwrap().session.run_batch(4);
+        assert_eq!(worker.search.as_ref().unwrap().session.races_done(), 20);
+
+        let provisional = PitStopRecord {
+            session: SessionId {
+                session_type: "race".into(),
+                number: 1,
+            },
+            track: "Imola".into(),
+            class: "LMP2".into(),
+            vehicle_id: BEHIND,
+            is_player: false,
+            lap: 10,
+            stationary_s: Some(40.0),
+            fuel_added_l: None,
+            energy_added_pct: None,
+            compound_before: Some(medium()),
+            compound_after: Some(medium()),
+            corners_changed: None,
+            repaired: Some(false),
+        };
+
+        // 1. Provisional stop for our class triggers re-root
+        let mut inbox1 = Inbox::default();
+        worker.take(WorkerMsg::Stops(vec![provisional.clone()]), &mut inbox1);
+        assert!(inbox1.new_class_stops);
+        worker.step(inbox1);
+        assert_eq!(
+            worker.search.as_ref().unwrap().session.races_done(),
+            16, // reroot resets to 0 then step() calls refine() once (batch_size = 16)
+            "provisional stop must re-root the search"
+        );
+        worker.search.as_mut().unwrap().session.run_batch(4);
+        let before_dup = worker.search.as_ref().unwrap().session.races_done();
+
+        // 2. Identical finalized overwrite (stationary within 1.5 s, same compound/repaired) does NOT re-root
+        let mut finalized_same = provisional.clone();
+        finalized_same.stationary_s = Some(40.5);
+        let mut inbox2 = Inbox::default();
+        worker.take(WorkerMsg::Stops(vec![finalized_same]), &mut inbox2);
+        assert!(!inbox2.new_class_stops);
+        worker.step(inbox2);
+        assert!(
+            worker.search.as_ref().unwrap().session.races_done() >= before_dup,
+            "identical finalized overwrite must not re-root the search"
+        );
+
+        // 3. Material finalized update (repaired flipped) DOES re-root
+        let mut finalized_changed = provisional.clone();
+        finalized_changed.repaired = Some(true);
+        let mut inbox3 = Inbox::default();
+        worker.take(WorkerMsg::Stops(vec![finalized_changed]), &mut inbox3);
+        assert!(inbox3.new_class_stops);
+        worker.step(inbox3);
+        assert_eq!(
+            worker.search.as_ref().unwrap().session.races_done(),
+            16,
+            "materially changed finalized stop must re-root"
+        );
+
+        // 4. Digest stops never set new_class_stops
+        let mut inbox4 = Inbox::default();
+        worker.take(
+            WorkerMsg::Digest(LapDigest {
+                source: "earlier.db".into(),
+                laps: Vec::new(),
+                stops: vec![PitStopRecord {
+                    lap: 5,
+                    ..provisional
+                }],
+            }),
+            &mut inbox4,
+        );
+        assert!(!inbox4.new_class_stops, "Digest stops must never set new_class_stops");
     }
 }

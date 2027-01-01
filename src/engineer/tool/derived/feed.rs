@@ -257,6 +257,18 @@ fn pit_committed(state: Option<&str>) -> bool {
     matches!(state, Some("requested" | "entering" | "exiting"))
 }
 
+/// Minimum stationary time (s) for a rival pit exit to emit a provisional `PitStopRecord`
+/// (filters out drive-through penalties).
+const MIN_PROVISIONAL_STOP_S: f64 = 1.0;
+
+/// A pit stop record ready to send to the strategy worker, flagged as finalized (out-lap complete)
+/// or provisional (rival just left pit box/lane).
+#[derive(Clone, Debug)]
+struct NewStop {
+    record: PitStopRecord,
+    finalized: bool,
+}
+
 /// The session the feed follows: what it read of it so far
 #[derive(Default)]
 struct Followed {
@@ -284,8 +296,10 @@ struct Followed {
     requests: RequestHold,
     /// When the last live state was sent
     sent_at: Option<Instant>,
-    /// Stops sent, by car and out lap
+    /// Finalized stops sent, by car and out lap
     stops_sent: HashSet<(i64, i64)>,
+    /// Provisional rival stops sent while out-lap is still in progress, by car and out lap
+    provisional_stops_sent: HashSet<(i64, i64)>,
     /// Our class rivals, as of the last live state
     class: BTreeSet<i64>,
     /// Our bodywork damage, while we have some
@@ -459,8 +473,9 @@ impl Feed {
         }
         conn.execute("DELETE FROM temp.strategy_laps", [])?;
         if !stops.is_empty() {
-            (f.stops_sent).extend(stops.iter().map(|stop| (stop.vehicle_id, stop.lap + 1)));
-            handle.send(WorkerMsg::Stops(stops));
+            f.mark_stops_sent(&stops);
+            let records = stops.into_iter().map(|s| s.record).collect();
+            handle.send(WorkerMsg::Stops(records));
         }
         f.sent_at = Some(Instant::now());
         let wakes = std::mem::take(&mut f.pending);
@@ -1235,14 +1250,27 @@ fn lap_row_with_saving(
 }
 
 impl Followed {
-    /// The stops whose out lap is complete and that weren't sent yet: a stint started by a stop.
-    /// The sender marks them sent
+    fn mark_stops_sent(&mut self, stops: &[NewStop]) {
+        for s in stops {
+            let key = (s.record.vehicle_id, s.record.lap + 1);
+            if s.finalized {
+                self.stops_sent.insert(key);
+                self.provisional_stops_sent.remove(&key);
+            } else {
+                self.provisional_stops_sent.insert(key);
+            }
+        }
+    }
+
+    /// Stops ready to send: finalized once the out-lap completes, plus provisional rival stops
+    /// as soon as a rival leaves its pit box/lane (`stationary_s >= MIN_PROVISIONAL_STOP_S`).
+    /// The sender marks them sent via [`Self::mark_stops_sent`].
     fn new_stops(
         &self,
         conn: &Connection,
         now: &Now,
         stream: Option<&Stream>,
-    ) -> rusqlite::Result<Vec<PitStopRecord>> {
+    ) -> rusqlite::Result<Vec<NewStop>> {
         let starts = rows(
             conn,
             "SELECT vehicle_id, start_lap FROM stints \
@@ -1258,12 +1286,173 @@ impl Followed {
             if self.stops_sent.contains(&(vehicle, out_lap)) {
                 continue;
             }
-            if let Some(stop) = stop_record(conn, now, vehicle, out_lap, stream)? {
-                stops.push(stop);
+            if let Some(record) = stop_record(conn, now, vehicle, out_lap, stream)? {
+                stops.push(NewStop {
+                    record,
+                    finalized: true,
+                });
+            } else if vehicle != now.us
+                && !self.provisional_stops_sent.contains(&(vehicle, out_lap))
+                && let Some(record) =
+                    provisional_rival_stop_record(conn, now, vehicle, out_lap, stream)?
+            {
+                stops.push(NewStop {
+                    record,
+                    finalized: false,
+                });
             }
         }
         Ok(stops)
     }
+}
+
+/// Provisional rival `PitStopRecord` emitted on pit-box/lane exit before `out_lap` finishes.
+fn provisional_rival_stop_record(
+    conn: &Connection,
+    now: &Now,
+    vehicle: i64,
+    out_lap: i64,
+    stream: Option<&Stream>,
+) -> rusqlite::Result<Option<PitStopRecord>> {
+    let lap = |lap: i64| {
+        row(
+            conn,
+            "SELECT * FROM lap_stats WHERE vehicle_id = ? AND lap = ?",
+            params![vehicle, lap],
+        )
+    };
+    let (Some(car), Some(out), Some(inl)) = (now.car(vehicle), lap(out_lap)?, lap(out_lap - 1)?)
+    else {
+        return Ok(None);
+    };
+    if out.b("complete") {
+        return Ok(None);
+    }
+    // Wait until the rival has left its pit box (or exited pit lane) and is actually moving off jacks.
+    let in_pit_lane = car.b("in_pit_lane");
+    if in_pit_lane && pit_committed(car.text("pit_state")) {
+        return Ok(None);
+    }
+    if in_pit_lane
+        && car
+            .f("speed_kmh")
+            .is_none_or(|kmh| !kmh.is_finite() || kmh / 3.6 < STOPPED_MS)
+    {
+        return Ok(None);
+    }
+    let Some(from) = inl.i("first_id") else {
+        return Ok(None);
+    };
+    let exit_id = car.i("telemetry_id").unwrap_or(i64::MAX);
+    let lane = match provisional_pit_lane_from_stream(stream, vehicle, out_lap - 1, out_lap) {
+        Some(lane) => lane,
+        None => pit_lane(conn, vehicle, from, exit_id)?,
+    };
+    if lane
+        .stationary_s
+        .is_none_or(|s| !s.is_finite() || s < MIN_PROVISIONAL_STOP_S)
+    {
+        return Ok(None);
+    }
+    let before = lap(out_lap - 2)?;
+    let severity_at = |id| -> rusqlite::Result<Option<i64>> {
+        Ok(car_state(conn, vehicle, id)?.map(|state| severity(&state)))
+    };
+    let repaired = match lane.entry_id {
+        Some(entry) => match (severity_at(entry)?, severity_at(exit_id)?) {
+            (Some(before_s), Some(after_s)) => Some(before_s > 0 && after_s == 0),
+            _ => None,
+        },
+        None => None,
+    };
+    Ok(Some(PitStopRecord {
+        session: now.session.clone(),
+        track: now.track.clone(),
+        class: car.text("vehicle_class").unwrap_or("").to_owned(),
+        vehicle_id: vehicle,
+        is_player: false,
+        lap: out_lap - 1,
+        stationary_s: lane.stationary_s,
+        fuel_added_l: None,
+        energy_added_pct: lane.energy_added_pct,
+        compound_before: named(before.as_ref().and_then(|l| l.text("front_compound")))
+            .map(Compound::from_name),
+        compound_after: named(car.text("front_compound")).map(Compound::from_name),
+        corners_changed: None,
+        repaired,
+    }))
+}
+
+fn provisional_pit_lane_from_stream(
+    stream: Option<&Stream>,
+    vehicle: i64,
+    in_lap: i64,
+    out_lap: i64,
+) -> Option<PitLane> {
+    let car = stream?.cars.get(&vehicle)?;
+    let mut combined: Option<super::PitSpan> = None;
+    let mut merge = |span: Option<super::PitSpan>| {
+        let Some(span) = span else {
+            return;
+        };
+        combined = Some(match combined {
+            None => span,
+            Some(mut acc) => {
+                if span.entry_id < acc.entry_id {
+                    acc.entry_id = span.entry_id;
+                    acc.fuel_in = span.fuel_in;
+                    acc.energy_in = span.energy_in;
+                }
+                if span.exit_id > acc.exit_id {
+                    acc.exit_id = span.exit_id;
+                    acc.fuel_out = span.fuel_out;
+                    acc.energy_out = span.energy_out;
+                }
+                if let Some(t) = span.stopped_first_t {
+                    acc.stopped_first_t = Some(acc.stopped_first_t.map_or(t, |m| m.min(t)));
+                }
+                if let Some(t) = span.stopped_last_t {
+                    acc.stopped_last_t = Some(acc.stopped_last_t.map_or(t, |m| m.max(t)));
+                }
+                acc
+            }
+        });
+    };
+    for l in &car.finished {
+        if l.lap == in_lap || l.lap == out_lap {
+            merge(l.pit_span);
+        }
+    }
+    if let Some(w) = &car.waiting
+        && (w.lap == in_lap || w.lap == out_lap)
+    {
+        merge(w.pit_span);
+    }
+    if let Some(c) = &car.current
+        && (c.lap == in_lap || c.lap == out_lap)
+    {
+        merge(c.pit_span);
+    }
+    let span = combined?;
+    let added = |before: Option<f64>, after: Option<f64>| {
+        before
+            .zip(after)
+            .filter(|(before, after)| *before > 0.0 || *after > 0.0)
+            .map(|(before, after)| after - before)
+    };
+    Some(PitLane {
+        entry_id: Some(span.entry_id),
+        stationary_s: span
+            .stopped_first_t
+            .zip(span.stopped_last_t)
+            .map(|(a, b)| b - a)
+            .filter(|s| s.is_finite() && *s >= 0.0),
+        fuel_added_l: added(span.fuel_in, span.fuel_out),
+        energy_added_pct: added(
+            energy_percent(span.energy_in),
+            energy_percent(span.energy_out),
+        ),
+    })
 }
 
 /// Car `vehicle`'s stop before `out_lap`, once the out lap is complete
@@ -2025,11 +2214,19 @@ fn race_root_for_class(
                 0.0,
             )
         } else {
+            // Bridge the brief pre-S/F pit-exit window on box-before-S/F tracks where a rival's
+            // `pit_state` returns to `"none"` while still in pit lane before crossing S/F into
+            // `out_lap` (so `stints` has not created the new stint yet).
+            let pre_sf_pit_exit = !is_us
+                && car.b("in_pit_lane")
+                && car.i("stint_start_lap").is_none_or(|start| {
+                    car.i("lap").is_some_and(|lap_no| start != lap_no)
+                });
             (
                 counted.max(driven) as u32 + 1,
                 now.at_s + to_line_s - race_start,
                 None,
-                pit_committed(car.text("pit_state")),
+                pit_committed(car.text("pit_state")) || pre_sf_pit_exit,
                 1.0 - frac,
             )
         };
@@ -3228,7 +3425,7 @@ mod tests {
         let [stop] = stops.as_slice() else {
             panic!("{stops:?}");
         };
-        assert_eq!(stop.corners_changed, Some([true, true, false, false]));
+        assert_eq!(stop.record.corners_changed, Some([true, true, false, false]));
     }
 
     #[test]
@@ -3328,9 +3525,11 @@ mod tests {
         .unwrap();
         let now = read_now(&conn);
         let stops = followed.new_stops(&conn, &now, None).unwrap();
-        let [stop] = stops.as_slice() else {
+        let [new_stop] = stops.as_slice() else {
             panic!("{stops:?}");
         };
+        assert!(new_stop.finalized);
+        let stop = &new_stop.record;
         assert!(stop.is_player);
         assert_eq!((stop.vehicle_id, stop.lap), (1, 3));
         assert_eq!(stop.compound_before, Some(Compound::from_name("Medium")));
@@ -3348,7 +3547,7 @@ mod tests {
         assert_eq!(stop.stationary_s, Some(25.0));
         // Not read again until sent, then not again
         assert_eq!(followed.new_stops(&conn, &now, None).unwrap().len(), 1);
-        followed.stops_sent.insert((1, 4));
+        followed.mark_stops_sent(&stops);
         assert!(followed.new_stops(&conn, &now, None).unwrap().is_empty());
     }
 
@@ -4395,6 +4594,143 @@ mod tests {
             order,
             vec![(10, 1), (2, 1), (10, 2), (2, 2)],
             "noted_laps must sweep chronologically by first_id instead of car-by-car"
+        );
+    }
+
+    #[test]
+    fn provisional_rival_stop_emits_on_pit_exit_both_sf_layouts_and_overwrites_on_finalize() {
+        // Layout 1: box before S/F (PitSpan on in-lap 3, out-lap 4 incomplete).
+        let conn = tables();
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 4, laps_completed = 3, in_pit_lane = 0, pit_state = 'none', \
+             speed_kmh = 180.0, front_compound = 'Soft', telemetry_id = 58 WHERE vehicle_id = 2;
+             INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, complete, front_compound) VALUES \
+                 (2, 2, 10, 29, 1, 'Medium'), \
+                 (2, 3, 30, 49, 1, 'Medium'), \
+                 (2, 4, 50, NULL, 0, 'Soft');
+             INSERT INTO car_state (telemetry_id, vehicle_id, body_damage_front) \
+                 VALUES (35, 2, 1), (58, 2, 0);
+             INSERT INTO telemetry (id, vehicle_id, session_time, lap_distance, in_pit_lane, \
+                 speed, fuel, virtual_energy) VALUES \
+                 (35, 2, 330, 900, 1, 16, 0, 0.10), \
+                 (40, 2, 335, 950, 1, 0.2, 0, 0.10), \
+                 (48, 2, 375, 950, 1, 0.1, 0, 1.00), \
+                 (52, 2, 378, 980, 1, 16, 0, 1.00), \
+                 (58, 2, 382, 200, 0, 50, 0, 1.00);
+             INSERT INTO stints (stint_id, vehicle_id, stint_number, start_reason, start_lap) \
+                 VALUES (4, 2, 2, 'pit stop', 4);",
+        )
+        .unwrap();
+        let mut followed = Followed::default();
+        let now = read_now(&conn);
+        let first = followed.new_stops(&conn, &now, None).unwrap();
+        assert_eq!(first.len(), 1, "provisional rival stop must emit on pit exit");
+        assert!(!first[0].finalized, "stop before out-lap completes must be provisional");
+        assert_eq!((first[0].record.vehicle_id, first[0].record.lap), (2, 3));
+        assert_eq!(first[0].record.stationary_s, Some(40.0));
+        assert_eq!(first[0].record.compound_after, Some(Compound::from_name("Soft")));
+        assert_eq!(first[0].record.repaired, Some(true));
+        followed.mark_stops_sent(&first);
+        // Not re-emitted while out-lap stays incomplete
+        assert!(followed.new_stops(&conn, &now, None).unwrap().is_empty());
+
+        // Out-lap completes -> finalized stop emits with identical (vehicle_id, lap) key
+        conn.execute(
+            "UPDATE lap_stats SET complete = 1, last_id = 60 WHERE vehicle_id = 2 AND lap = 4",
+            [],
+        )
+        .unwrap();
+        let now_done = read_now(&conn);
+        let second = followed.new_stops(&conn, &now_done, None).unwrap();
+        assert_eq!(second.len(), 1, "finalized stop must emit once out-lap completes");
+        assert!(second[0].finalized);
+        assert_eq!((second[0].record.vehicle_id, second[0].record.lap), (2, 3));
+        followed.mark_stops_sent(&second);
+        assert!(followed.new_stops(&conn, &now_done, None).unwrap().is_empty());
+
+        // Layout 2: box after S/F (PitSpan sits on in-progress `car.current` out-lap in Stream)
+        let mut stream = Stream::default();
+        let mut track_car = super::Car::default();
+        let mut current = super::LapBuild::new(&super::Sample::default(), 6, None);
+        current.pit_span = Some(super::PitSpan {
+            entry_id: 200,
+            exit_id: 220,
+            stopped_first_t: Some(600.0),
+            stopped_last_t: Some(642.5),
+            fuel_in: Some(0.0),
+            fuel_out: Some(0.0),
+            energy_in: Some(0.10),
+            energy_out: Some(1.00),
+        });
+        track_car.current = Some(current);
+        stream.cars.insert(2, track_car);
+        let lane = provisional_pit_lane_from_stream(Some(&stream), 2, 5, 6)
+            .expect("box-after-S/F PitSpan in car.current must be read");
+        assert_eq!(lane.stationary_s, Some(42.5));
+        assert_eq!(lane.energy_added_pct, Some(90.0));
+    }
+
+    #[test]
+    fn provisional_rival_stop_skips_drive_through_and_still_stopped_car() {
+        let conn = tables();
+        // Drive-through (stationary_s = 0.4 s < 1.0 s) must NOT emit a provisional stop
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 4, laps_completed = 3, in_pit_lane = 0, pit_state = 'none', \
+             speed_kmh = 180.0, front_compound = 'Medium', telemetry_id = 58 WHERE vehicle_id = 2;
+             INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, complete, front_compound) VALUES \
+                 (2, 2, 10, 29, 1, 'Medium'), \
+                 (2, 3, 30, 49, 1, 'Medium'), \
+                 (2, 4, 50, NULL, 0, 'Medium');
+             INSERT INTO telemetry (id, vehicle_id, session_time, lap_distance, in_pit_lane, \
+                 speed, fuel, virtual_energy) VALUES \
+                 (35, 2, 330, 900, 1, 16, 0, 0.50), \
+                 (40, 2, 335.0, 950, 1, 0.5, 0, 0.50), \
+                 (41, 2, 335.4, 950, 1, 0.5, 0, 0.50), \
+                 (58, 2, 345, 200, 0, 50, 0, 0.50);
+             INSERT INTO stints (stint_id, vehicle_id, stint_number, start_reason, start_lap) \
+                 VALUES (4, 2, 2, 'pit stop', 4);",
+        )
+        .unwrap();
+        let followed = Followed::default();
+        assert!(
+            followed.new_stops(&conn, &read_now(&conn), None).unwrap().is_empty(),
+            "drive-through (< 1.0 s stationary) must not emit provisional stop"
+        );
+
+        // Rival still stopped on jacks in pit box (in_pit_lane = 1, speed < STOPPED_MS) must wait
+        conn.execute_batch(
+            "UPDATE cars_now SET in_pit_lane = 1, pit_state = 'none', speed_kmh = 0.0, telemetry_id = 48 \
+             WHERE vehicle_id = 2;
+             INSERT INTO telemetry (id, vehicle_id, session_time, lap_distance, in_pit_lane, \
+                 speed, fuel, virtual_energy) VALUES \
+                 (48, 2, 360.0, 950, 1, 0.0, 0, 0.80);",
+        )
+        .unwrap();
+        assert!(
+            followed.new_stops(&conn, &read_now(&conn), None).unwrap().is_empty(),
+            "rival still stationary in pit box must not emit premature provisional stop"
+        );
+
+        // Pre-S/F pit exit bridge: rival has in_pit_lane = 1, pit_state = 'none', stint_start_lap != lap
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 5, laps_completed = 4, in_pit_lane = 1, pit_state = 'none', \
+             speed_kmh = 60.0 WHERE vehicle_id = 2;",
+        )
+        .unwrap();
+        let mut followed_root = Followed::default();
+        let live = followed_root
+            .live_state_with_weather(&conn, &read_now(&conn), Some(dry_weather_now()), 5.0)
+            .unwrap();
+        let rival = live
+            .race
+            .unwrap()
+            .cars
+            .into_iter()
+            .find(|c| c.vehicle_id == 2)
+            .unwrap();
+        assert!(
+            rival.pit_requested,
+            "pre-S/F pit-exit rival with in_pit_lane=1, pit_state='none', stint_start_lap!=lap must keep pit_requested=true"
         );
     }
 }
