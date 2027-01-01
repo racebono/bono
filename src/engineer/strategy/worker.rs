@@ -330,6 +330,8 @@ impl Drop for Handle {
 /// The messages drained between two batches, coalesced
 #[derive(Default)]
 struct Inbox {
+    /// The live state is the first of a new or restarted session
+    started: bool,
     /// Laps, stops or a digest arrived (already in the pool)
     new_rows: bool,
     /// Stops or a digest arrived: they refit at once
@@ -583,14 +585,25 @@ impl Worker {
                 inbox.new_stops = true;
             }
             WorkerMsg::Live { state, wakes } => {
-                let session_changed = inbox
-                    .live
-                    .as_ref()
-                    .or(self.live.as_ref())
-                    .is_some_and(|prev| prev.fit.session != state.fit.session);
-                if session_changed {
-                    inbox.fuel_profile = None;
-                    inbox.auto_save_adopted = None;
+                match inbox.live.as_ref().or(self.live.as_ref()) {
+                    None => inbox.started = true,
+                    // A restarted race keeps its session, but its clock goes back (the recorder
+                    // starts a new epoch past the same 1 s). All the burst held before is the old
+                    // race's, except the rows, already in the pool, and the queries to answer
+                    Some(prev)
+                        if prev.fit.session != state.fit.session
+                            || state.at_s < prev.at_s - 1.0 =>
+                    {
+                        *inbox = Inbox {
+                            started: true,
+                            new_rows: inbox.new_rows,
+                            new_stops: inbox.new_stops,
+                            queries: std::mem::take(&mut inbox.queries),
+                            shutdown: inbox.shutdown,
+                            ..Inbox::default()
+                        };
+                    }
+                    Some(_) => {}
                 }
                 inbox.live = Some(*state);
                 for wake in wakes {
@@ -658,13 +671,7 @@ impl Worker {
     /// re-roots it, as does a live state while there's no search, or a read that changed what our
     /// stops can fit; then the queries are answered and the search refined by a batch
     fn step(&mut self, mut inbox: Inbox) {
-        let started = (inbox.live.as_ref()).is_some_and(|live| {
-            (self.live.as_ref()).is_none_or(|old| {
-                // A restarted race keeps its session, but its clock goes back (the recorder starts
-                // a new epoch past the same 1 s)
-                old.fit.session != live.fit.session || live.at_s < old.at_s - 1.0
-            })
-        });
+        let started = inbox.started;
         if started {
             if self.live.is_some() {
                 self.persist_digest();
@@ -2537,7 +2544,7 @@ mod tests {
 
         let published = Arc::new(Published::default());
         let mut worker = Worker::new(None, config(16), published.clone());
-        let mut step = |at_s: f64, our_pit_stops: u32| {
+        let step = |worker: &mut Worker, at_s: f64, our_pit_stops: u32| {
             let state = Box::new(LiveState {
                 our_pit_stops,
                 ..live("race", at_s, false)
@@ -2549,15 +2556,32 @@ mod tests {
             let state = lock(&published.orders);
             (state.orders.accept_save_plan, state.current_stint)
         };
-        step(900.0, 1);
+        step(&mut worker, 900.0, 1);
         lock(&published.orders).orders = DriverStrategyOrders {
             accept_save_plan: true,
             ..DriverStrategyOrders::default()
         };
         // The clock may step back a little in the same race.
-        assert_eq!(step(899.5, 1), (true, 2));
+        assert_eq!(step(&mut worker, 899.5, 1), (true, 2));
         // The same session with its clock further back is the race restarted.
-        assert_eq!(step(5.0, 0), (false, 1));
+        assert_eq!(step(&mut worker, 5.0, 0), (false, 1));
+        lock(&published.orders).orders.accept_save_plan = true;
+
+        // Restarted while the worker was busy: the burst holds the end of the old race too, and the
+        // new one is already past where the worker last saw the old one.
+        let mut inbox = Inbox::default();
+        for (at_s, wakes) in [
+            (900.0, vec![WakeEvent::OurStopFinished, WakeEvent::LapFinished]),
+            (0.0, Vec::new()),
+            (7.0, vec![WakeEvent::PhaseChanged]),
+        ] {
+            let state = Box::new(live("race", at_s, false));
+            worker.take(WorkerMsg::Live { state, wakes }, &mut inbox);
+        }
+        assert!(!inbox.our_stop_finished && !inbox.our_lap);
+        assert!(matches!(inbox.wake, Some(WakeEvent::PhaseChanged)));
+        worker.step(inbox);
+        assert!(!lock(&published.orders).orders.accept_save_plan);
     }
 
     #[test]
@@ -2789,6 +2813,21 @@ mod tests {
             worker.fuel_profile.is_none(),
             "stale FuelProfile from prior session before new-session Live must not leak"
         );
+
+        // Nor may the old race's when the same session restarts.
+        for (at_s, profile) in [(900.0, Some(7.0)), (5.0, None)] {
+            let mut inbox = Inbox::default();
+            if at_s < 900.0 {
+                worker.take(WorkerMsg::FuelProfile(sample_profile(8.0)), &mut inbox);
+            }
+            let (state, wakes) = (Box::new(live("race-2", at_s, false)), Vec::new());
+            worker.take(WorkerMsg::Live { state, wakes }, &mut inbox);
+            if let Some(s_max) = profile {
+                worker.take(WorkerMsg::FuelProfile(sample_profile(s_max)), &mut inbox);
+            }
+            worker.step(inbox);
+            assert_eq!(worker.fuel_profile.as_ref().map(|p| p.s_max), profile);
+        }
     }
 
     #[test]
