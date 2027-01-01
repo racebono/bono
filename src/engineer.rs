@@ -724,6 +724,8 @@ struct StrategyRunner {
     /// `on_box_call_flipped_back` whether a stop is still armed in this stint.
     played_box_lap: Option<(u32, u32)>,
     box_call_ids: std::collections::HashSet<u64>,
+    one_shot_calls: HashMap<u64, (strategy::controller::OneShotCallTag, i64)>,
+    race_over: bool,
     cached_byok_client: Option<(ModelConfig, Arc<dyn CommentaryClient>)>,
     ready_tx: mpsc::UnboundedSender<QueuedCall>,
     ready_rx: mpsc::UnboundedReceiver<QueuedCall>,
@@ -749,6 +751,8 @@ impl StrategyRunner {
             last_urgent_box: UrgentBoxState::None,
             played_box_lap: None,
             box_call_ids: std::collections::HashSet::new(),
+            one_shot_calls: HashMap::new(),
+            race_over: false,
             cached_byok_client: None,
             ready_tx,
             ready_rx,
@@ -808,6 +812,20 @@ impl StrategyRunner {
                 None
             }
             _ => None,
+        }
+    }
+
+    fn track_one_shot_event(&mut self, event: &ControllerEvent, call_id: u64) {
+        let speech = match event {
+            ControllerEvent::Speak(s) => Some(s),
+            ControllerEvent::PrepareAndSpeak { speech, .. }
+            | ControllerEvent::CancelStop { speech } => speech.as_ref(),
+            _ => None,
+        };
+        if let Some(speech) = speech
+            && let Some(tag) = speech.one_shot_tag
+        {
+            self.one_shot_calls.insert(call_id, (tag, speech.epoch));
         }
     }
 
@@ -1010,11 +1028,19 @@ impl StrategyRunner {
 
     fn on_call_outcome(&mut self, outcome: CallOutcome) {
         let is_box = self.box_call_ids.remove(&outcome.id);
+        let one_shot = self.one_shot_calls.remove(&outcome.id);
         if outcome.id == self.last_urgent_id && self.last_urgent_box == UrgentBoxState::Active {
             self.last_urgent_box = match outcome.status {
                 CallStatus::Played => UrgentBoxState::Played,
                 CallStatus::Dropped => UrgentBoxState::Dropped,
             };
+        }
+        if outcome.status == CallStatus::Dropped
+            && let Some((tag, call_epoch)) = one_shot
+        {
+            let current_stint = lock(&self.live_pit_state).pit_stops.saturating_add(1);
+            self.controller
+                .on_one_shot_dropped(tag, call_epoch, current_stint, self.race_over);
         }
         let mut map = lock(&self.pending_pit_calls);
         match outcome.status {
@@ -1092,6 +1118,8 @@ impl StrategyRunner {
         self.last_urgent_box = UrgentBoxState::None;
         self.played_box_lap = None;
         self.box_call_ids.clear();
+        self.one_shot_calls.clear();
+        self.race_over = false;
         self.cached_byok_client = None;
         *lock(&self.live_pit_state) = LivePitState::default();
         for (_, entry) in lock(&self.pending_pit_calls).drain() {
@@ -2443,7 +2471,10 @@ impl Engineer {
         let (wetness_step, rain_level) = weather
             .as_ref()
             .map_or((0, 0), |w| (w.state.step, w.state.level));
-        let strategy_snap = tool.strategy();
+        // Neither may be from before a restart, which the strategy worker may not have seen yet.
+        let strategy_snap = tool
+            .strategy()
+            .filter(|s| s.at_s <= race.session_time_s + 1.0);
         let fuel_plan = tool
             .fuel_plan()
             .filter(|p| p.matches_live(race.pit_stops, race.lap, race.session_time_s));
@@ -2484,11 +2515,22 @@ impl Engineer {
                 &orders,
                 strategy_snap.as_ref(),
             );
-        let rival_behind_s = progress
+        let live_margin_laps = fuel_plan.as_ref().zip(fuel_left).map(|(plan, level)| {
+            plan.live_margin_laps(level, race.lap, race.lap_fraction.unwrap_or(0.0))
+        });
+        let close_rival_ahead = progress
+            .pulse
+            .as_ref()
+            .and_then(|pulse| pulse.rival_ahead.as_ref())
+            .and_then(|rival| Some((rival.name.clone(), rival.gap_s?)));
+        let close_rival_behind = progress
             .pulse
             .as_ref()
             .and_then(|pulse| pulse.rival_behind.as_ref())
-            .and_then(|rival| rival.gap_s);
+            .and_then(|rival| Some((rival.name.clone(), rival.gap_s?)));
+        let rival_behind_s = close_rival_behind.as_ref().map(|(_, gap)| *gap);
+        self.strategy.race_over =
+            race.phase.as_deref() == Some("over") || race.finished_or_retired;
         let pit_service = sim.and_then(|s| s.pit());
         let (
             auto_prepare,
@@ -2542,6 +2584,11 @@ impl Engineer {
             base_push_burn,
             uses_energy,
             push_margin_laps_to_target,
+            live_margin_laps,
+            live_fuel_left: fuel_left,
+            laps_to_flag,
+            close_rival_ahead,
+            close_rival_behind,
             last_lap_feedback,
             last_completed_lap,
             rival_behind_s,
@@ -2577,6 +2624,10 @@ impl Engineer {
                     tool.set_auto_save_adopted(*adopted);
                     continue;
                 }
+                ControllerEvent::CallOffSave => {
+                    tool.call_off_save();
+                    continue;
+                }
                 ControllerEvent::BackoffStintToPush { stint } => {
                     tool.backoff_stint_to_push(*stint);
                     continue;
@@ -2610,6 +2661,7 @@ impl Engineer {
                 race.lap,
                 race.pit_stops,
             );
+            self.strategy.track_one_shot_event(&event, call_id);
             let live_pit_state = self.strategy.live_pit_state.clone();
             let pending_pit_calls = self.strategy.pending_pit_calls.clone();
             let expected_lap = race.lap;
@@ -2834,6 +2886,7 @@ impl Engineer {
                         render(speech, None, call_id).await;
                     }
                     ControllerEvent::SetAutoSaveAdopted(_)
+                    | ControllerEvent::CallOffSave
                     | ControllerEvent::BackoffStintToPush { .. } => {}
                 }
             });
@@ -3052,6 +3105,9 @@ impl Engineer {
     /// Records what became of a proactive strategy call
     fn report(&mut self, outcome: CallOutcome) {
         log::info!("Proactive call {}: {}", outcome.id, outcome.status.as_str());
+        self.strategy.race_over = (self.progress.as_ref())
+            .and_then(|progress| progress.race.as_ref())
+            .is_some_and(|race| race.phase.as_deref() == Some("over") || race.finished_or_retired);
         self.strategy.on_call_outcome(outcome.clone());
         #[cfg(test)]
         self.outcomes.push(outcome);
@@ -12592,6 +12648,7 @@ mod tests {
             epoch: 1,
             lang: "en".into(),
             time_to_pit_entry_s: Some(25.0),
+            one_shot_tag: None,
         });
         assert!(
             r_j.track_box_event(&speak_box, sp_id, sp_follow, None, 30, 0)
@@ -12653,6 +12710,7 @@ mod tests {
                 pos_p10: 4.0,
                 pos_p90: 6.0,
                 laps_mean: 56.0,
+                stops_mean: 1.0,
                 time_s_mean: 5400.0,
                 time_s_p10: 5390.0,
                 time_s_p90: 5410.0,
@@ -12717,6 +12775,11 @@ mod tests {
             base_push_burn: None,
             uses_energy: false,
             push_margin_laps_to_target: None,
+            live_margin_laps: None,
+            live_fuel_left: None,
+            laps_to_flag: None,
+            close_rival_ahead: None,
+            close_rival_behind: None,
             last_lap_feedback: None,
             last_completed_lap: None,
             rival_behind_s: None,
@@ -12768,6 +12831,192 @@ mod tests {
             engineer.strategy.controller.urgent_box_lap(),
             None,
             "drop_stale_proactive_front flipping back an unstarted BoxNow must notify on_box_call_flipped_back"
+        );
+    }
+
+    #[test]
+    fn dropped_one_shot_strategy_call_rearms_up_to_cap_and_ignores_stale_epoch_or_race_over() {
+        use crate::engineer::{
+            strategy::{
+                Compound, Move, WakeEvent,
+                controller::{
+                    ControllerEvent, ControllerTick, MAX_ONE_SHOT_REARMS, OneShotCallTag,
+                    StrategySpeech, StrategySpeechKind,
+                },
+                orders::DriverStrategyOrders,
+                search::{Expected, PlanSummary, StopForecast, StopTyreAction, StrategySnapshot},
+            },
+            tool::RaceNow,
+        };
+
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        let make_l3_tick = |epoch: i64, lap: u32, pit_stops: u32| {
+            let plan = PlanSummary {
+                r#move: Move::StayOut,
+                rank: 1,
+                expected: Expected {
+                    races: 512,
+                    pos_mean: 3.0,
+                    pos_p10: 2.0,
+                    pos_p90: 4.0,
+                    laps_mean: 57.0,
+                    stops_mean: 2.0,
+                    time_s_mean: 5400.0,
+                    time_s_p10: 5390.0,
+                    time_s_p90: 5410.0,
+                    p_dry: 0.0,
+                    p_out_of_tyres: 0.0,
+                },
+                lead_over_next: None,
+                lead_over_distinct_call: None,
+                leaves_on_wets: None,
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: false,
+                lead_over_other_kind: None,
+                held_for: 2,
+                hinges_on: Vec::new(),
+                follows: Some(StopForecast {
+                    share: 1.0,
+                    lap_p10: 28,
+                    lap_median: 28,
+                    lap_p90: 29,
+                    compound: Compound::from_name("Medium"),
+                    compound_share: 1.0,
+                    tyre_action: StopTyreAction::Keep,
+                }),
+                outlap_traffic: None,
+            };
+            ControllerTick {
+                epoch,
+                race: RaceNow {
+                    lap,
+                    pit_stops,
+                    session_time_s: f64::from(lap) * 100.0,
+                    ..RaceNow::default()
+                },
+                strategy: Some(StrategySnapshot {
+                    at_s: f64::from(lap) * 100.0,
+                    root_lap: lap,
+                    root_pit_stops: pit_stops,
+                    root_in_pit_lane: false,
+                    wake_event: WakeEvent::LapFinished,
+                    races_simulated: 512,
+                    moves_evaluated: 2,
+                    plans: vec![plan],
+                    advisory_save: None,
+                    rivals: Vec::new(),
+                }),
+                strategy_calls: true,
+                orders: DriverStrategyOrders::default(),
+                lang: "en".into(),
+                ..ControllerTick::default()
+            }
+        };
+
+        // Initial emission + MAX_ONE_SHOT_REARMS (2) drops -> re-emits twice, then caps on 3rd drop.
+        for attempt in 0..=MAX_ONE_SHOT_REARMS {
+            engineer.strategy.update_live_pit(3 + u32::from(attempt), 0, false);
+            let ev = engineer.strategy.controller.tick(&make_l3_tick(1, 3 + u32::from(attempt), 0));
+            let speech = ev.iter().find_map(|e| match e {
+                ControllerEvent::Speak(s)
+                    if matches!(s.kind, StrategySpeechKind::RacePlanBrief { .. }) =>
+                {
+                    Some(s)
+                }
+                _ => None,
+            });
+            let speech = speech.unwrap_or_else(|| {
+                panic!("attempt {attempt} should emit RacePlanBrief, got {ev:?}")
+            });
+            assert_eq!(speech.one_shot_tag, Some(OneShotCallTag::RacePlanBrief));
+            let id = engineer.strategy.next_id();
+            engineer.strategy.track_one_shot_event(&ev[0], id);
+            engineer.report(CallOutcome {
+                id,
+                status: CallStatus::Dropped,
+            });
+        }
+        // After 3rd drop (cap = 2 retries exhausted), must NOT re-emit.
+        let ev_capped = engineer.strategy.controller.tick(&make_l3_tick(1, 6, 0));
+        assert!(
+            !ev_capped.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(StrategySpeech {
+                    kind: StrategySpeechKind::RacePlanBrief { .. },
+                    ..
+                })
+            )),
+            "must stop re-arming after MAX_ONE_SHOT_REARMS ({MAX_ONE_SHOT_REARMS}) drops: {ev_capped:?}"
+        );
+
+        // Stale epoch drop and race_over drop must NOT re-arm PitExitBrief.
+        let mut eng2 = Engineer::new(reqwest::Client::new(), None);
+        eng2.strategy.update_live_pit(30, 1, false);
+        let mut exit = make_l3_tick(2, 30, 0);
+        let _ = eng2.strategy.controller.tick(&exit);
+        exit.race.in_pit_lane = true;
+        let _ = eng2.strategy.controller.tick(&exit);
+        exit.race.in_pit_lane = false;
+        exit.race.pit_stops = 1;
+        exit.live_margin_laps = Some(0.5);
+        exit.strategy = Some(strategy::search::StrategySnapshot {
+            at_s: 3050.0,
+            root_lap: 30,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
+            wake_event: strategy::WakeEvent::OurStopFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![strategy::search::PlanSummary {
+                r#move: strategy::Move::StayOut,
+                rank: 1,
+                expected: strategy::search::Expected {
+                    races: 256,
+                    pos_mean: 2.0,
+                    pos_p10: 1.0,
+                    pos_p90: 3.0,
+                    laps_mean: 25.0,
+                    stops_mean: 0.0,
+                    time_s_mean: 2500.0,
+                    time_s_p10: 2490.0,
+                    time_s_p90: 2510.0,
+                    p_dry: 0.0,
+                    p_out_of_tyres: 0.0,
+                },
+                lead_over_next: None,
+                lead_over_distinct_call: None,
+                leaves_on_wets: None,
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: false,
+                lead_over_other_kind: None,
+                held_for: 1,
+                hinges_on: Vec::new(),
+                follows: None,
+                outlap_traffic: None,
+            }],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev_exit = eng2.strategy.controller.tick(&exit);
+        assert!(ev_exit.iter().any(|e| matches!(
+            e,
+            ControllerEvent::Speak(StrategySpeech {
+                kind: StrategySpeechKind::PitExitBrief { stint: 2, .. },
+                ..
+            })
+        )));
+        // Drop with race_over = true -> must NOT re-arm.
+        let id2 = eng2.strategy.next_id();
+        eng2.strategy.track_one_shot_event(&ev_exit[0], id2);
+        eng2.strategy.race_over = true;
+        eng2.strategy.on_call_outcome(CallOutcome {
+            id: id2,
+            status: CallStatus::Dropped,
+        });
+        let ev_after = eng2.strategy.controller.tick(&exit);
+        assert!(
+            ev_after.is_empty(),
+            "drop after race_over must NOT re-arm PitExitBrief: {ev_after:?}"
         );
     }
 }

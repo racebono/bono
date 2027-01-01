@@ -34,6 +34,11 @@ pub struct DriverStrategyOrders {
     /// Stint-scoped compound constraint (`Prefer(Compound)` / `Avoid(Compound)` / `AvoidWet`).
     /// Clears on `OurStopFinished`.
     pub compound_preference: Option<CompoundOrder>,
+    /// Race-scoped confirmation adopting Bono's live fuel-saving plan across stints without
+    /// pinning a fixed percentage. Explicit per-stint `Push`/`SavePct`/`TargetBurn` orders still
+    /// take precedence. Persists across `on_pit_stop_finished`; ends when Bono calls off the save.
+    #[serde(default)]
+    pub accept_save_plan: bool,
 }
 
 /// Fuel target for one race stint.
@@ -152,6 +157,9 @@ impl DriverStrategyOrders {
                 CompoundOrder::AvoidWet => parts.push("avoid wet tyres".into()),
             }
         }
+        if self.accept_save_plan {
+            parts.push("accept save plan".into());
+        }
         Some(parts.join(" | "))
     }
 }
@@ -213,6 +221,7 @@ mod tests {
             ignore_damage_pace_loss: Some((2, false)),
             stop_lap: Some(StopLapOrder::ExactLap(25)),
             compound_preference: Some(CompoundOrder::AvoidWet),
+            accept_save_plan: true,
         };
 
         orders.on_pit_stop_finished(2);
@@ -226,6 +235,7 @@ mod tests {
         assert_eq!(orders.stop_lap, None);
         assert_eq!(orders.compound_preference, None);
         assert_eq!(orders.ignore_damage_pace_loss, None);
+        assert!(orders.accept_save_plan);
         assert_eq!(orders.fuel_margin_laps, Some(0.5));
         assert_eq!(orders.final_stint_fuel, Some(StintFuelTarget::Push));
         assert_eq!(
@@ -263,5 +273,24 @@ mod tests {
         orders.ignore_damage_pace_loss = Some((2, false));
         assert!(orders.on_damage_observed(2, true));
         assert_eq!(orders.ignore_damage_pace_loss, None);
+    }
+
+    #[test]
+    fn accept_save_plan_persists_across_pit_stop_and_renders_in_snapshot() {
+        let mut orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        assert!(!orders.is_default());
+        orders.on_pit_stop_finished(2);
+        assert!(orders.accept_save_plan);
+        assert!(!orders.is_default());
+        let line = orders
+            .snapshot_line(2)
+            .expect("accept_save_plan must render in snapshot_line");
+        assert!(
+            line.contains("accept save plan"),
+            "snapshot_line should mention accept save plan, got: {line}"
+        );
     }
 }

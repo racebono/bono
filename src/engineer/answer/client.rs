@@ -257,7 +257,16 @@ impl AnswerClient {
             .post_background(PATH, &body, &mut attempts)
             .await?;
         let mut turn = Turn::default();
-        turn.read(response, &mut |_| {}).await?;
+        if let Round::Done(
+            stop @ (StopReason::MaxTokens
+            | StopReason::ContextWindowExceeded
+            | StopReason::Refusal),
+        ) = turn.read(response, &mut |_| {}).await?
+        {
+            return Err(MotivationError::Other(anyhow::anyhow!(
+                "motivation reply ended with {stop:?}"
+            )));
+        }
         Ok(turn.text)
     }
 
@@ -1552,5 +1561,45 @@ mod tests {
                 .is_some(),
             "Easy guard must also reject stint_fuel: null to protect future stints"
         );
+    }
+
+    #[tokio::test]
+    async fn send_motivation_rejects_max_tokens_and_refusal_partial_text() {
+        let max_tokens_resp = sse(&[
+            text("Levanta"),
+            ("done", json!({"stop_reason": "max_tokens", "usage": {}})),
+        ]);
+        let refusal_resp = sse(&[
+            text("I cannot"),
+            ("done", json!({"stop_reason": "refusal", "usage": {}})),
+        ]);
+        let ok_resp = sse(&[text("Ahorra cuatro coma siete."), done()]);
+
+        let (url, _requests) = mock_headers(vec![max_tokens_resp, refusal_resp, ok_resp], "").await;
+        let (client, _lease) = client(url);
+
+        let err_max = client
+            .send_motivation(request())
+            .await
+            .expect_err("max_tokens partial reply must be rejected so fallback runs");
+        assert!(
+            matches!(err_max, MotivationError::Other(_)),
+            "expected MotivationError::Other for max_tokens, got {err_max:?}"
+        );
+
+        let err_refusal = client
+            .send_motivation(request())
+            .await
+            .expect_err("refusal reply must be rejected");
+        assert!(
+            matches!(err_refusal, MotivationError::Other(_)),
+            "expected MotivationError::Other for refusal, got {err_refusal:?}"
+        );
+
+        let ok = client
+            .send_motivation(request())
+            .await
+            .expect("normal end_turn motivation reply must succeed");
+        assert_eq!(ok, "Ahorra cuatro coma siete.");
     }
 }

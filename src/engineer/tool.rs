@@ -367,11 +367,38 @@ impl Engineer {
             .map_or_else(DriverStrategyOrders::default, worker::Handle::orders)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_strategy_and_stint_for_test(&self, stint: u32, snap: StrategySnapshot) {
+        if let Some(strategy) = &self.inner.shared.strategy {
+            strategy.set_strategy_and_stint_for_test(stint, snap);
+        }
+    }
+
     /// Adopts (`true`) or clears (`false`) engine-initiated (`Auto`) fuel saving in `SearchSession`.
     /// Non-blocking channel send + atomic store.
     pub fn set_auto_save_adopted(&self, adopted: bool) {
         if let Some(strategy) = &self.inner.shared.strategy {
             strategy.send(worker::WorkerMsg::SetAutoSaveAdopted(adopted));
+        }
+    }
+
+    pub fn auto_save_adopted(&self) -> bool {
+        self.inner
+            .shared
+            .strategy
+            .as_ref()
+            .is_some_and(worker::Handle::auto_save_adopted)
+    }
+
+    /// Clears auto-save adoption and the pilot's acceptance after Bono called off the running save.
+    /// Brief mutex lock + non-blocking channel send.
+    pub fn call_off_save(&self) {
+        if let Some(strategy) = &self.inner.shared.strategy {
+            let _ = strategy.modify_orders(|orders, _, _| {
+                orders.accept_save_plan = false;
+                Ok(())
+            });
+            strategy.send(worker::WorkerMsg::SetAutoSaveAdopted(false));
         }
     }
 

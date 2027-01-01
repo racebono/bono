@@ -134,6 +134,17 @@ impl ByokAnswers {
             .run_turn(req, &mut |_| {})
             .await
             .map_err(map_motivation_error)?;
+        if matches!(
+            reply.stop,
+            crate::provider::StopReason::MaxTokens
+                | crate::provider::StopReason::ContextWindowExceeded
+                | crate::provider::StopReason::Refusal
+        ) {
+            return Err(MotivationError::Other(anyhow::anyhow!(
+                "motivation reply terminated with {:?}",
+                reply.stop
+            )));
+        }
         Ok(reply.text)
     }
 }
@@ -513,5 +524,75 @@ mod tests {
             !body.contains("Give no pit or strategy instruction"),
             "BYOK Motivation prompt must not ban strategy instructions when STRATEGY_NOW is present"
         );
+    }
+
+    #[tokio::test]
+    async fn byok_send_motivation_rejects_max_tokens_and_refusal() {
+        let truncated_chunk = json!({
+            "model": "gpt-5-mini",
+            "choices": [{"delta": {"content": "Levanta"}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 512}
+        });
+        let sse = (200, format!("data: {truncated_chunk}\n\ndata: [DONE]\n\n"));
+        let (url, _requests) = mock_openai(vec![sse]).await;
+        let mut cfg = ModelConfig::default();
+        cfg.set_provider(ModelProvider::OpenAi);
+        cfg.openai.base_url.set(Some(url));
+        cfg.openai.model.set("gpt-5-mini".into());
+        let answers = ByokAnswers::new(
+            &cfg,
+            EngineerStyle::Neutral,
+            false,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let request = AnswerRequest {
+            turn_id: "turn-trunc".into(),
+            mode: AnswerMode::Motivation,
+            reply_language: ReplyLanguage {
+                code: "es".into(),
+                name: "Spanish".into(),
+                explicit: true,
+            },
+            situation: SituationHeader::unknown(),
+            transcript: Vec::new(),
+            question: "Moment: Fuel coaching.".into(),
+            snapshot: String::new(),
+        };
+        let err = answers
+            .send_motivation(EngineerStyle::Neutral, false, request.clone())
+            .await
+            .expect_err("MaxTokens reply must be rejected so caller falls back to template");
+        assert!(matches!(err, MotivationError::Other(_)), "{err:?}");
+
+        // ContextWindowExceeded (e.g. OpenAI model_length / Ollama full context) must also reject.
+        let ctx_chunk = json!({
+            "model": "gpt-5-mini",
+            "choices": [{"delta": {"content": "Box"}, "finish_reason": "model_length"}],
+            "usage": {"prompt_tokens": 8000, "completion_tokens": 1}
+        });
+        let (url2, _) = mock_openai(vec![(
+            200,
+            format!("data: {ctx_chunk}\n\ndata: [DONE]\n\n"),
+        )])
+        .await;
+        let mut cfg2 = ModelConfig::default();
+        cfg2.set_provider(ModelProvider::OpenAi);
+        cfg2.openai.base_url.set(Some(url2));
+        cfg2.openai.model.set("gpt-5-mini".into());
+        let answers2 = ByokAnswers::new(
+            &cfg2,
+            EngineerStyle::Neutral,
+            false,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let err2 = answers2
+            .send_motivation(EngineerStyle::Neutral, false, request)
+            .await
+            .expect_err("ContextWindowExceeded reply must be rejected");
+        assert!(matches!(err2, MotivationError::Other(_)), "{err2:?}");
     }
 }

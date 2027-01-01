@@ -178,6 +178,8 @@ pub struct RaceNow {
     pub suspension_damage: f64,
     /// Aerodynamic damage (0-1)
     pub aero_damage: f64,
+    /// True when the simulator reported an explicit aero-damage reading (not NULL/stale REST drop).
+    pub aero_damage_known: bool,
     /// Bodywork damage summed over the zones (1 some, 2 more a zone)
     pub body_damage: u32,
     pub parts_detached: bool,

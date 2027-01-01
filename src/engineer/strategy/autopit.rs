@@ -1597,6 +1597,7 @@ pub(crate) mod tests {
                 time_s_p10: 0.0,
                 time_s_p90: 0.0,
                 laps_mean: 10.0,
+                stops_mean: 1.0,
                 p_dry: 0.0,
                 p_out_of_tyres: 0.0,
             },
