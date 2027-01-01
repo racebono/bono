@@ -482,9 +482,10 @@ pub(crate) fn parse_fuel_phases(
                         );
                     }
                     PhaseScope::CurrentStint { current_lap, .. } => {
-                        if end <= current_lap {
+                        let min_lap = current_lap.max(1);
+                        if end <= min_lap {
                             bail!(
-                                "until_lap ({end}) must be greater than current lap ({current_lap})"
+                                "until_lap ({end}) must be greater than current lap ({min_lap})"
                             );
                         }
                         if prev_until.is_some_and(|prev| end <= prev) {
@@ -1788,5 +1789,20 @@ mod tests {
                 .and_then(|a| apply_args(&mut o, ctx, false, false, a));
             assert!(res.is_err(), "invalid phases must be rejected: {bad}");
         }
+
+        // Pre-lap-1 (`current_lap == 0`): `until_lap: 1` is dead-on-arrival and must be rejected.
+        let lap0_ctx = LiveOrderContext {
+            current_lap: 0,
+            ..ctx
+        };
+        let dead_lap1: AdjustArgs = serde_json::from_value(json!({
+            "stint_fuel": [{ "phases": [{ "mode": "save_pct", "value": 8.0, "until_lap": 1 }, { "mode": "push" }] }]
+        }))
+        .unwrap();
+        let mut o0 = DriverStrategyOrders::default();
+        assert!(
+            apply_args(&mut o0, lap0_ctx, false, false, dead_lap1).is_err(),
+            "until_lap: 1 on current_lap == 0 must be rejected"
+        );
     }
 }

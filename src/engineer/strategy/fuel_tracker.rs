@@ -390,11 +390,14 @@ fn has_adoptable_advisory(
     snap: &StrategySnapshot,
     orders: &DriverStrategyOrders,
     current_stint: u32,
+    race_lap: u32,
+    stint_lap: u32,
 ) -> bool {
     snap.advisory_save.as_ref().is_some_and(|adv| {
         !matches!(
             adv.r#move,
-            Move::StayOutSave { goal, .. } if goal_blocked_by_push(orders, current_stint, goal)
+            Move::StayOutSave { goal, .. }
+                if goal_blocked_by_push(orders, current_stint, race_lap, stint_lap, goal)
         )
     })
 }
@@ -433,15 +436,17 @@ const TARGET_BANKED_MAX_STOP_SHARE: f64 = 0.05;
 pub(crate) fn goal_blocked_by_push(
     orders: &super::orders::DriverStrategyOrders,
     stint: u32,
+    race_lap: u32,
+    stint_lap: u32,
     goal: SaveGoal,
 ) -> bool {
     match goal {
         SaveGoal::SkipFinalSplash => matches!(
-            orders.resolve_stint_target(stint, true),
+            orders.resolve_target_at(stint, race_lap, stint_lap, true).1,
             super::orders::StintFuelTarget::Push
         ),
         SaveGoal::CutStopAcrossRace | SaveGoal::BridgeToEvent => matches!(
-            orders.resolve_stint_target(stint, false),
+            orders.resolve_target_at(stint, race_lap, stint_lap, false).1,
             super::orders::StintFuelTarget::Push
         ),
         SaveGoal::DriverOrder => false,
@@ -1294,10 +1299,11 @@ impl FuelSaveTracker {
         let Some(snap) = tick.strategy else {
             return;
         };
-        if self
-            .active_goal
-            .is_some_and(|g| goal_blocked_by_push(tick.orders, current_stint, g))
-        {
+        let stint_start_lap = tick.stint_start_lap.max(1);
+        let stint_lap = tick.lap.saturating_sub(stint_start_lap).saturating_add(1);
+        if self.active_goal.is_some_and(|g| {
+            goal_blocked_by_push(tick.orders, current_stint, tick.lap, stint_lap, g)
+        }) {
             self.state = FuelSaveState::Idle;
             self.active_goal = None;
             self.active_save_pct = None;
@@ -1312,7 +1318,8 @@ impl FuelSaveTracker {
         let best_stay = snap.plans.iter().find(|p| p.r#move.stays_out());
         let best_stay_save = best_stay.filter(|p| matches!(p.r#move, Move::StayOutSave { .. }));
         let best_stay_is_save = best_stay_save.is_some();
-        let adoptable_advisory = has_adoptable_advisory(snap, tick.orders, current_stint);
+        let adoptable_advisory =
+            has_adoptable_advisory(snap, tick.orders, current_stint, tick.lap, stint_lap);
         if best_stay_is_save
             || (!adoptable_advisory
                 && self
@@ -1604,15 +1611,21 @@ impl FuelSaveTracker {
         }
 
         // Stateless ActiveAuto OpeningPush -> Saving transition with 2-snapshot debounce:
-        // stay quiet while the live winning save move is still in an opening push phase; once it
-        // flips to active saving across 2 distinct snapshots (traffic cleared or push laps done),
-        // transition to Saving and emit PhaseTransition.
+        // stay quiet while the live winning save move is still in an opening push phase (or
+        // absent while awaiting adoption / during a noisy root); only flip to Saving once a live
+        // StayOutSave calls for active saving across 2 distinct snapshots.
         if self.active_auto_phase == Some(AutoPhaseMode::OpeningPush) {
-            if cur_save_pct <= 0.1 {
+            let live_cur_save_pct = live_save.and_then(|p| match &p.r#move {
+                Move::StayOutSave { plan, .. } => {
+                    Some(plan.save_pct_at(current_stint, tick.lap, stint_lap))
+                }
+                _ => None,
+            });
+            let Some(live_pct) = live_cur_save_pct.filter(|&p| p > 0.1) else {
                 self.auto_phase_flip_snaps = 0;
                 self.last_auto_phase_snap_at_s = None;
                 return;
-            }
+            };
             let distinct = self
                 .last_auto_phase_snap_at_s
                 .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
@@ -1637,15 +1650,15 @@ impl FuelSaveTracker {
                     (a, b) => a.or(b),
                 };
                 self.active_goal = Some(goal);
-                self.active_save_pct = Some(cur_save_pct);
-                self.announced_save_pct = Some(cur_save_pct);
+                self.active_save_pct = Some(live_pct);
+                self.announced_save_pct = Some(live_pct);
                 self.last_update_lap = Some(tick.lap);
-                let target_burn = base_burn.map_or(0.0, |b| b * (1.0 - cur_save_pct / 100.0));
+                let target_burn = base_burn.map_or(0.0, |b| b * (1.0 - live_pct / 100.0));
                 let cue = build_cue(
                     tick,
                     goal,
                     current_stint,
-                    cur_save_pct,
+                    live_pct,
                     target_burn,
                     None,
                     None,
@@ -1804,7 +1817,9 @@ impl FuelSaveTracker {
         let Move::StayOutSave { goal, plan } = &adv.r#move else {
             return;
         };
-        if goal_blocked_by_push(tick.orders, current_stint, *goal) {
+        let stint_start_lap = tick.stint_start_lap.max(1);
+        let stint_lap = tick.lap.saturating_sub(stint_start_lap).saturating_add(1);
+        if goal_blocked_by_push(tick.orders, current_stint, tick.lap, stint_lap, *goal) {
             self.check_push_order_conflict(tick, current_stint, base_burn, events);
             return;
         }
@@ -1813,8 +1828,6 @@ impl FuelSaveTracker {
         else {
             return;
         };
-        let stint_start_lap = tick.stint_start_lap.max(1);
-        let stint_lap = tick.lap.saturating_sub(stint_start_lap).saturating_add(1);
         let cur_pct = plan.save_pct_at(current_stint, tick.lap, stint_lap);
         let is_opening_push = cur_pct <= 0.1 && plan.has_any_saving_in(current_stint);
         let req_save_pct = if is_opening_push {
@@ -1904,7 +1917,7 @@ impl FuelSaveTracker {
                 .map(|fb| fb.lap)
                 .or(tick.last_completed_lap);
             self.awaiting_adopted_snapshot = !initiated_from_plans
-                && has_adoptable_advisory(snap, tick.orders, current_stint);
+                && has_adoptable_advisory(snap, tick.orders, current_stint, tick.lap, stint_lap);
             self.adopted_snap_at_s = Some(snap.at_s);
             if matches!(
                 goal,
@@ -8459,5 +8472,66 @@ mod tests {
                 .any(|e| matches!(e, FuelSaveEvent::PhaseTransition { .. })),
             "re-armed PhaseTransition must discard when BoxNow leads: {ev_box:?}"
         );
+    }
+
+    #[test]
+    fn opening_push_does_not_flip_to_saving_when_live_save_is_absent() {
+        use super::super::orders::PhaseBound;
+        use super::super::{SavePhase, StintSaveSchedule};
+
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+        let push_then_save_plan = StintFuelPlan {
+            by_stint: std::collections::BTreeMap::from([(
+                1,
+                StintSaveSchedule::phases(vec![
+                    SavePhase {
+                        save_pct: 0.0,
+                        bound: Some(PhaseBound::UntilRaceLap(10)),
+                    },
+                    SavePhase {
+                        save_pct: 5.5,
+                        bound: None,
+                    },
+                ]),
+            )]),
+            stop_saving_when_banked: true,
+        };
+        let make_snap = |at_s: f64| {
+            let mut snap = snap_advisory(at_s, 1, 5.5, 12.0, 2, 0.0, 0.0);
+            snap.plans[0].expected.stops_mean = 2.0;
+            snap.advisory_save.as_mut().unwrap().r#move = Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: push_then_save_plan.clone(),
+            };
+            snap.advisory_save.as_mut().unwrap().expected.stops_mean = 1.0;
+            snap
+        };
+        let mut tracker = FuelSaveTracker::new();
+        let s1 = make_snap(500.0);
+        let mut t1 = make_tick(5, 0, AutoFuelSaving::Auto, Some(&s1), &orders, &profile);
+        t1.stint_start_lap = 1;
+        let ev1 = tracker.tick(&t1);
+        assert!(
+            ev1.iter().any(|e| matches!(
+                e,
+                FuelSaveEvent::AutoInitiate { cue }
+                    if cue.phase_hint == Some(PhaseCueHint::PushForNow)
+            )),
+            "must initiate PushForNow: {ev1:?}"
+        );
+        // Next two distinct snapshots before adoption lands (live_save is still None in `plans`):
+        // must NOT fall back to active_save_pct (5.5%) and emit a spurious PhaseTransition!
+        for at_s in [505.0, 510.0] {
+            let s = make_snap(at_s);
+            let mut t = make_tick(5, 0, AutoFuelSaving::Auto, Some(&s), &orders, &profile);
+            t.stint_start_lap = 1;
+            let ev = tracker.tick(&t);
+            assert!(
+                !ev.iter()
+                    .any(|e| matches!(e, FuelSaveEvent::PhaseTransition { .. })),
+                "OpeningPush must not flip to Saving while live_save is None: {ev:?}"
+            );
+        }
     }
 }

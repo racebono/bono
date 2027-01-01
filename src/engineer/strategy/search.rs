@@ -493,9 +493,45 @@ impl SearchSession {
     }
 
     /// Sets the 1-based race lap on which our current stint started (`1` for stint 1).
+    /// Refreshes root burn and moves if non-default orders are already loaded so builder chaining
+    /// order (`with_orders` then `with_stint_start_lap` or vice versa) cannot shift phases.
     pub fn with_stint_start_lap(mut self, start_lap: u32) -> Self {
-        self.stint_start_lap = start_lap.max(1);
+        let next = start_lap.max(1);
+        if self.stint_start_lap != next {
+            self.stint_start_lap = next;
+            if !self.orders.is_default() {
+                self.refresh_root_burn_from_orders();
+                self.rebuild_moves();
+            }
+        }
         self
+    }
+
+    fn refresh_root_burn_from_orders(&mut self) {
+        if let Some(us_idx) = self.root.cars.iter().position(|car| car.is_us) {
+            let tank = self.root.cars[us_idx].tank;
+            let our_margin = LapContext::clamp_fuel_margin(
+                self.orders.fuel_margin_laps,
+                tank,
+                self.root_base_burn,
+            );
+            let laps_left = self.root.laps_left(&self.root.cars[us_idx], self.ref_lap_s);
+            let fuel = self.root.cars[us_idx].fuel;
+            let is_final =
+                laps_left <= laps_of_with_margin(fuel * 1.15, self.root_base_burn, our_margin);
+            let next_race_lap = self.our_laps.saturating_add(1);
+            let next_stint_lap = next_race_lap
+                .saturating_sub(self.stint_start_lap.max(1))
+                .saturating_add(1);
+            let (_, target) = self.orders.resolve_target_at(
+                self.current_stint,
+                next_race_lap,
+                next_stint_lap,
+                is_final,
+            );
+            self.root.cars[us_idx].burn_per_lap =
+                orders::effective_burn(target, self.root_base_burn);
+        }
     }
 
     /// Carries the previous root's best unadopted advisory saving move and its `held_for` count.
@@ -549,14 +585,23 @@ impl SearchSession {
     /// competing in `plans`.
     fn is_unadopted_save_move(&self, m: &Move) -> bool {
         let adopted = self.auto_save_adopted || self.orders.accept_save_plan;
+        let next_race_lap = self.our_laps.saturating_add(1);
+        let next_stint_lap = next_race_lap
+            .saturating_sub(self.stint_start_lap.max(1))
+            .saturating_add(1);
         match m {
             Move::StayOutSave {
                 goal: SaveGoal::DriverOrder,
                 ..
             } => false,
             Move::StayOutSave { goal, .. } => {
-                super::fuel_tracker::goal_blocked_by_push(&self.orders, self.current_stint, *goal)
-                    || (!adopted && !self.has_explicit_saving_order_now())
+                super::fuel_tracker::goal_blocked_by_push(
+                    &self.orders,
+                    self.current_stint,
+                    next_race_lap,
+                    next_stint_lap,
+                    *goal,
+                ) || (!adopted && !self.has_explicit_saving_order_now())
             }
             Move::BoxNow(s) if s.post_stop_plan.is_some() => !adopted,
             _ => false,
@@ -566,37 +611,9 @@ impl SearchSession {
     /// Applies driver strategy orders for `current_stint` and rebuilds root moves.
     pub fn with_orders(mut self, orders: DriverStrategyOrders, current_stint: u32) -> Self {
         self.current_stint = current_stint.max(1);
-        if let Some(us_idx) = self.root.cars.iter().position(|car| car.is_us) {
-            let tank = self.root.cars[us_idx].tank;
-            let our_margin =
-                LapContext::clamp_fuel_margin(orders.fuel_margin_laps, tank, self.root_base_burn);
-            let laps_left = self.root.laps_left(&self.root.cars[us_idx], self.ref_lap_s);
-            let fuel = self.root.cars[us_idx].fuel;
-            let is_final =
-                laps_left <= laps_of_with_margin(fuel * 1.15, self.root_base_burn, our_margin);
-            let next_race_lap = self.our_laps.saturating_add(1);
-            let next_stint_lap = next_race_lap
-                .saturating_sub(self.stint_start_lap.max(1))
-                .saturating_add(1);
-            let (_, target) = orders.resolve_target_at(
-                self.current_stint,
-                next_race_lap,
-                next_stint_lap,
-                is_final,
-            );
-            self.root.cars[us_idx].burn_per_lap =
-                orders::effective_burn(target, self.root_base_burn);
-        }
         self.orders = orders;
-        self.moves = self.generate_root_moves();
-        self.records = vec![
-            MoveRecord {
-                rivals: vec![StopTally::default(); self.rivals.len()],
-                ..MoveRecord::default()
-            };
-            self.moves.len()
-        ];
-        self.races_done = 0;
+        self.refresh_root_burn_from_orders();
+        self.rebuild_moves();
         self
     }
 
@@ -1023,8 +1040,19 @@ impl SearchSession {
             .saturating_sub(push_fuel_laps)
             .div_ceil(push_tank_laps);
 
+        let next_race_lap = self.our_laps.saturating_add(1);
+        let next_stint_lap = next_race_lap
+            .saturating_sub(self.stint_start_lap.max(1))
+            .saturating_add(1);
         let resolve_cap = |stint: u32, is_final: bool| -> Option<f64> {
-            match self.orders.resolve_stint_target(stint, is_final) {
+            let target = if stint == s0 {
+                self.orders
+                    .resolve_target_at(stint, next_race_lap, next_stint_lap, is_final)
+                    .1
+            } else {
+                self.orders.resolve_stint_target(stint, is_final)
+            };
+            match target {
                 StintFuelTarget::Auto { max_save_pct } => Some(
                     max_save_pct
                         .filter(|c| c.is_finite() && *c > 0.0)
@@ -1034,14 +1062,77 @@ impl SearchSession {
                 StintFuelTarget::SavePct(_) | StintFuelTarget::TargetBurn(_) => None,
             }
         };
-        let pinned_save = |stint: u32, is_final: bool| -> Option<f64> {
-            match self.orders.resolve_stint_target(stint, is_final) {
-                StintFuelTarget::Push => Some(0.0),
-                StintFuelTarget::SavePct(p) if p.is_finite() => Some(p.clamp(0.0, 95.0)),
+        let target_pct_of = |t: StintFuelTarget, ref_burn: f64| -> f64 {
+            match t {
+                StintFuelTarget::Push | StintFuelTarget::Auto { .. } => 0.0,
+                StintFuelTarget::SavePct(p) if p.is_finite() => p.clamp(0.0, 95.0),
                 StintFuelTarget::TargetBurn(b) if b.is_finite() && b > 0.0 => {
-                    Some(((1.0 - b / base_burn) * 100.0).clamp(0.0, 95.0))
+                    ((1.0 - b / ref_burn.max(1e-6)) * 100.0).clamp(0.0, 95.0)
                 }
-                _ => None,
+                _ => 0.0,
+            }
+        };
+        let schedule_to_save_sched =
+            |sched: &orders::StintFuelSchedule, ref_burn: f64| -> super::StintSaveSchedule {
+                match sched {
+                    orders::StintFuelSchedule::Constant(t) => {
+                        super::StintSaveSchedule::Constant(target_pct_of(*t, ref_burn))
+                    }
+                    orders::StintFuelSchedule::Phases(phases) => super::StintSaveSchedule::Phases(
+                        phases
+                            .iter()
+                            .map(|p| super::SavePhase {
+                                save_pct: target_pct_of(p.target, ref_burn),
+                                bound: p.bound,
+                            })
+                            .collect(),
+                    ),
+                }
+            };
+        let schedule_fixed_laps = |sched: &orders::StintFuelSchedule,
+                                   start_race_lap: u32,
+                                   start_stint_lap: u32,
+                                   avail: f64,
+                                   ref_burn: f64|
+         -> usize {
+            match sched {
+                orders::StintFuelSchedule::Constant(t) => {
+                    let pct = target_pct_of(*t, ref_burn);
+                    let burn = ref_burn * (1.0 - pct / 100.0);
+                    let m = if pct > 1e-3 {
+                        LapContext::clamp_fuel_margin(Some(save_cushion), us.tank, burn)
+                    } else {
+                        push_margin
+                    };
+                    laps_of_with_margin(avail, burn, m)
+                }
+                orders::StintFuelSchedule::Phases(_) => {
+                    let mut used = 0.0;
+                    let mut laps = 0usize;
+                    for d in 0..super::simulator::MAX_SIM_LAPS as u32 {
+                        let (_, t) = sched.resolve_at(
+                            start_race_lap.saturating_add(d),
+                            start_stint_lap.saturating_add(d),
+                        );
+                        let pct = target_pct_of(t, ref_burn);
+                        let burn = ref_burn * (1.0 - pct / 100.0);
+                        if !(burn.is_finite() && burn > 0.0) {
+                            break;
+                        }
+                        let m = if pct > 1e-3 {
+                            LapContext::clamp_fuel_margin(Some(save_cushion), us.tank, burn)
+                        } else {
+                            push_margin
+                        };
+                        if used + burn + m * burn <= avail + 1e-9 {
+                            used += burn;
+                            laps += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    laps
+                }
             }
         };
         let solve_multi_stint = |start_stint: u32,
@@ -1061,29 +1152,27 @@ impl SearchSession {
                 let stint_no = start_stint + k as u32;
                 let is_final = k + 1 == total_stints;
                 let avail = if k == 0 { first_fuel } else { us.tank };
-                if lift_first_push
-                    && k == 0
-                    && matches!(
-                        self.orders.resolve_stint_target(stint_no, is_final),
-                        StintFuelTarget::Push
-                    )
-                {
+                let (slot_race_lap, slot_stint_lap) = if stint_no == s0 {
+                    (next_race_lap, next_stint_lap)
+                } else {
+                    (1, 1)
+                };
+                let cur_target = self
+                    .orders
+                    .resolve_target_at(stint_no, slot_race_lap, slot_stint_lap, is_final)
+                    .1;
+                let sched = self.orders.resolve_stint_schedule(stint_no, is_final);
+                if lift_first_push && k == 0 && matches!(cur_target, StintFuelTarget::Push) {
                     if profile.s_max > 0.1 {
                         auto_slots.push((stint_no, avail, profile.s_max));
                     } else {
                         fixed_laps += laps_of_with_margin(avail, ref_burn, push_margin);
                         plan.by_stint.insert(stint_no, 0.0.into());
                     }
-                } else if let Some(pct) = pinned_save(stint_no, is_final) {
-                    let burn = ref_burn * (1.0 - pct / 100.0);
-                    let m = if pct > 1e-3 {
-                        LapContext::clamp_fuel_margin(Some(save_cushion), us.tank, burn)
-                    } else {
-                        push_margin
-                    };
-                    fixed_laps += laps_of_with_margin(avail, burn, m);
-                    plan.by_stint.insert(stint_no, pct.into());
-                } else {
+                } else if matches!(
+                    sched,
+                    orders::StintFuelSchedule::Constant(StintFuelTarget::Auto { .. })
+                ) {
                     let cap = resolve_cap(stint_no, is_final).unwrap_or(0.0);
                     if cap > 0.1 {
                         auto_slots.push((stint_no, avail, cap));
@@ -1091,6 +1180,16 @@ impl SearchSession {
                         fixed_laps += laps_of_with_margin(avail, ref_burn, push_margin);
                         plan.by_stint.insert(stint_no, 0.0.into());
                     }
+                } else {
+                    fixed_laps += schedule_fixed_laps(
+                        sched,
+                        slot_race_lap,
+                        slot_stint_lap,
+                        avail,
+                        ref_burn,
+                    );
+                    plan.by_stint
+                        .insert(stint_no, schedule_to_save_sched(sched, ref_burn));
                 }
             }
             let needed = total_laps.saturating_sub(fixed_laps);
@@ -1151,10 +1250,6 @@ impl SearchSession {
 
         let mut out = Vec::new();
         let mut seen_s0_pcts: Vec<f64> = Vec::new();
-        let next_race_lap = self.our_laps.saturating_add(1);
-        let next_stint_lap = next_race_lap
-            .saturating_sub(self.stint_start_lap.max(1))
-            .saturating_add(1);
         let target_to_pct = |t: StintFuelTarget| -> f64 {
             match t {
                 StintFuelTarget::Push | StintFuelTarget::Auto { .. } => 0.0,
@@ -1679,6 +1774,7 @@ impl SearchSession {
             inventory,
             our_orders: Some(&self.orders),
             stint_orders_active: true,
+            our_fuel_laps: None,
         };
         let times = plan_times_s(us, ctx, &plans);
         let mut order = (0..plans.len()).collect::<Vec<_>>();
@@ -2171,27 +2267,31 @@ impl SearchSession {
                         orders::StintFuelSchedule::Constant(*t)
                     }
                     orders::StintFuelSchedule::Phases(phases) => {
-                        let mut cursor = self.our_laps.saturating_add(1);
-                        let mapped = phases
-                            .iter()
-                            .map(|p| {
-                                let bound = match p.bound {
-                                    Some(orders::PhaseBound::StintLaps(dur)) => {
-                                        cursor = cursor.saturating_add(dur);
-                                        Some(orders::PhaseBound::UntilRaceLap(cursor))
-                                    }
-                                    Some(orders::PhaseBound::UntilRaceLap(end)) => {
-                                        cursor = cursor.max(end);
-                                        Some(orders::PhaseBound::UntilRaceLap(end))
-                                    }
-                                    None => None,
-                                };
-                                orders::FuelPhase {
-                                    target: p.target,
-                                    bound,
+                        let next_race_lap = self.our_laps.saturating_add(1);
+                        let mut cursor = next_race_lap;
+                        let mut mapped = Vec::with_capacity(phases.len());
+                        for p in phases {
+                            let bound = match p.bound {
+                                Some(orders::PhaseBound::StintLaps(dur)) => {
+                                    cursor = cursor.saturating_add(dur);
+                                    Some(orders::PhaseBound::UntilRaceLap(cursor))
                                 }
-                            })
-                            .collect();
+                                Some(orders::PhaseBound::UntilRaceLap(end)) => {
+                                    if end <= next_race_lap {
+                                        return Err(format!(
+                                            "until_lap ({end}) must be greater than current lap ({next_race_lap})"
+                                        ));
+                                    }
+                                    cursor = cursor.max(end);
+                                    Some(orders::PhaseBound::UntilRaceLap(end))
+                                }
+                                None => None,
+                            };
+                            mapped.push(orders::FuelPhase {
+                                target: p.target,
+                                bound,
+                            });
+                        }
                         orders::StintFuelSchedule::Phases(mapped)
                     }
                 };
@@ -2712,8 +2812,10 @@ fn rank_with_demoted(
         order.push(left.remove(best));
     }
 
-    // Multi-phase simplicity guard: demote any automatic multi-phase StayOutSave below a steady
-    // same-goal StayOutSave (both within run-dry cap) unless it clearly beats it.
+    // Multi-phase simplicity guard: promote a steady same-goal StayOutSave ahead of an
+    // automatic multi-phase StayOutSave (both within run-dry cap) unless the multi-phase plan
+    // clearly beats it — promoting `steady` instead of demoting `mp` avoids elevating an
+    // unrelated move sitting between them.
     let mut idx = 0;
     while idx < order.len() {
         let m = order[idx];
@@ -2732,8 +2834,9 @@ fn rank_with_demoted(
             })
             && !multiphase_clearly_beats(rows[m], rows[order[steady_pos]], config)
         {
-            let mp = order.remove(idx);
-            order.insert(steady_pos, mp);
+            let steady = order.remove(steady_pos);
+            order.insert(idx, steady);
+            idx += 1;
             continue;
         }
         idx += 1;
@@ -6269,5 +6372,228 @@ mod tests {
         assert!(plan.save_pct_at(1, 6, 6) < 1e-6);
         assert!((plan.save_pct_at(1, 8, 8) - 6.0).abs() < 1e-6);
         assert!(!plan.stop_saving_when_banked);
+    }
+
+    #[test]
+    fn multi_phase_push_tail_blocks_advisory_adoption_and_solves_from_current_lap() {
+        use super::orders::{FuelPhase, PhaseBound, StintFuelSchedule, StintFuelTarget};
+
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let car = CarSimState {
+            laps: 12,
+            fuel: 40.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 40 }, dry(), vec![car]);
+        let mut orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        orders.stint_fuel.insert(
+            1,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(8.0),
+                    bound: Some(PhaseBound::UntilRaceLap(10)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        let sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_auto_save_adopted(true)
+        .with_orders(orders, 1);
+
+        let cut_moves: Vec<&Move> = sess
+            .moves
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    Move::StayOutSave {
+                        goal: SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert!(
+            !cut_moves.is_empty(),
+            "push tail should still generate advisory stop-cutting candidates"
+        );
+        for mv in &cut_moves {
+            assert!(
+                sess.is_unadopted_save_move(mv),
+                "stop-cutting move must remain unadopted during ordered Push tail: {mv:?}"
+            );
+            if let Move::StayOutSave { plan, .. } = mv {
+                assert!(
+                    (plan.save_pct_at(1, 13, 13) - 8.0).abs() > 0.25,
+                    "push-tail candidate must solve fresh save %, not pin expired phase-0 8%: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn with_stint_start_lap_after_with_orders_refreshes_burn_and_moves() {
+        use super::orders::{FuelPhase, PhaseBound, StintFuelSchedule, StintFuelTarget};
+
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let car = CarSimState {
+            laps: 27,
+            fuel: 80.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 45 }, dry(), vec![car]);
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(
+            2,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(10.0),
+                    bound: Some(PhaseBound::StintLaps(5)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        let sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_orders(orders, 2)
+        .with_stint_start_lap(26);
+
+        let us_car = sess.root.cars.iter().find(|c| c.is_us).unwrap();
+        assert!(
+            (us_car.burn_per_lap - 4.5).abs() < 1e-6,
+            "root burn must refresh to 4.5 after with_stint_start_lap(26), got {}",
+            us_car.burn_per_lap
+        );
+        assert!(
+            sess.moves.iter().any(|m| matches!(
+                m,
+                Move::StayOutSave {
+                    goal: SaveGoal::DriverOrder,
+                    ..
+                }
+            )),
+            "must rebuild DriverOrder saving move after with_stint_start_lap(26)"
+        );
+    }
+
+    #[test]
+    fn simplicity_guard_promotes_steady_without_promoting_stay_out_between_them() {
+        use super::super::{SavePhase, StintSaveSchedule};
+        use super::orders::PhaseBound;
+
+        let mp = Move::StayOutSave {
+            goal: SaveGoal::SkipFinalSplash,
+            plan: StintFuelPlan {
+                by_stint: std::collections::BTreeMap::from([(
+                    1,
+                    StintSaveSchedule::Phases(vec![
+                        SavePhase {
+                            save_pct: 8.0,
+                            bound: Some(PhaseBound::UntilRaceLap(15)),
+                        },
+                        SavePhase {
+                            save_pct: 0.0,
+                            bound: None,
+                        },
+                    ]),
+                )]),
+                stop_saving_when_banked: true,
+            },
+        };
+        let stay = Move::StayOut;
+        let steady = Move::StayOutSave {
+            goal: SaveGoal::SkipFinalSplash,
+            plan: StintFuelPlan::single_stint(1, 5.0),
+        };
+        let mk = |t: f64| vec![row(1.0, t, false); 64];
+        let r_mp = mk(100.0);
+        let r_stay = mk(100.2);
+        let r_steady = mk(100.4);
+        let moves = vec![mp, stay, steady];
+        let rows: Vec<&[RaceRow]> = vec![&r_mp, &r_stay, &r_steady];
+        let shares = vec![None, None, None];
+        let order = rank_with_demoted(&moves, &rows, &shares, &SearchConfig::default(), 1).0;
+        assert_eq!(
+            order,
+            vec![2, 0, 1],
+            "steady (2) must lead ahead of mp (0) and StayOut (1)"
+        );
+    }
+
+    #[test]
+    fn score_custom_plan_rejects_past_until_lap() {
+        use super::orders::{FuelPhase, PhaseBound, StintFuelSchedule, StintFuelTarget};
+
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let car = CarSimState {
+            laps: 14, // next simulated lap is 15
+            fuel: 80.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 30 }, dry(), vec![car]);
+        let sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        );
+        let past = CustomPlan::WithFuelTarget {
+            plan: Box::new(CustomPlan::Move(Move::StayOut)),
+            schedule: StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(8.0),
+                    bound: Some(PhaseBound::UntilRaceLap(15)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        };
+        assert!(
+            sess.score_custom_plan(&past).is_err(),
+            "score_custom_plan must reject until_lap <= next simulated lap (15)"
+        );
     }
 }

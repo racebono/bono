@@ -717,6 +717,7 @@ impl Session {
     }
 
     fn record_watched_pit_states(&mut self, s: &PulseSample) {
+        let mut current = HashMap::new();
         for r in s
             .rival_ahead
             .iter()
@@ -724,11 +725,12 @@ impl Session {
             .chain(&s.class_leader)
             .chain(s.nearby_class_rivals.iter().map(|n| &n.rival))
         {
-            self.rival_in_pit.insert(r.vehicle, r.in_pit_lane);
+            current.insert(r.vehicle, r.in_pit_lane);
             if r.in_pit_lane {
                 self.rival_pit_laps.insert(r.vehicle, s.lap);
             }
         }
+        self.rival_in_pit = current;
     }
 
     fn raise(&mut self, kind: MomentKind, s: &PulseSample, text: String) {
@@ -1030,13 +1032,34 @@ impl Session {
             .iter_mut()
             .find(|r| r.kind == MomentKind::RivalPitted)
         {
-            for car in newly_pitted {
-                if !existing.pitted.iter().any(|c| c.vehicle == car.vehicle) {
-                    existing.pitted.push(car);
+            if now - existing.at_s <= t.batch_s {
+                for car in newly_pitted {
+                    if !existing.pitted.iter().any(|c| c.vehicle == car.vehicle) {
+                        existing.pitted.push(car);
+                    }
                 }
+                if any_p1 && !existing.bypasses_cooldown {
+                    existing.bypasses_cooldown = true;
+                    existing.at_s = now;
+                }
+                existing.text = format_pitted(&existing.pitted);
+            } else if !existing.bypasses_cooldown {
+                // Stale cooldown-held Priority 2 pack entry: replace rather than piggybacking a
+                // long-past pack stop or inheriting its expired timestamp.
+                existing.at_s = now;
+                existing.bypasses_cooldown = any_p1;
+                existing.text = format_pitted(&newly_pitted);
+                existing.pitted = newly_pitted;
+            } else if any_p1 {
+                // Another Priority 1 car pitted while an earlier P1 call waited on `breathing`.
+                for car in newly_pitted {
+                    if !existing.pitted.iter().any(|c| c.vehicle == car.vehicle) {
+                        existing.pitted.push(car);
+                    }
+                }
+                existing.at_s = now;
+                existing.text = format_pitted(&existing.pitted);
             }
-            existing.bypasses_cooldown |= any_p1;
-            existing.text = format_pitted(&existing.pitted);
         } else {
             let text = format_pitted(&newly_pitted);
             self.waiting.push(Raised {
@@ -1520,10 +1543,29 @@ impl Session {
                 quiet.fuel_save_active && raised.kind == MomentKind::FuelMarginTight;
             now - raised.at_s <= keep && !finished && !suppressed_fuel && told(raised, s, t).is_some()
         });
-        let first = self.waiting.first()?.at_s;
-        let bypasses_batch = self.waiting.iter().any(|raised| raised.bypasses_batch);
-        let bypasses_cooldown = self.waiting.iter().any(|raised| raised.bypasses_cooldown);
-        let supersedes = self.waiting.iter().any(|raised| raised.kind.supersedes());
+        let in_cooldown = now < self.quiet_until_s;
+        let first = self
+            .waiting
+            .iter()
+            .filter(|r| !in_cooldown || r.bypasses_cooldown)
+            .map(|r| r.at_s)
+            .reduce(f64::min)?;
+        let bypasses_batch = self
+            .waiting
+            .iter()
+            .filter(|r| !in_cooldown || r.bypasses_cooldown)
+            .any(|raised| raised.bypasses_batch);
+        let supersedes = self
+            .waiting
+            .iter()
+            .filter(|r| !in_cooldown || r.bypasses_cooldown)
+            .any(|raised| raised.kind.supersedes());
+        let pit_batch_wait = !bypasses_batch
+            && self
+                .waiting
+                .iter()
+                .filter(|r| !in_cooldown || r.bypasses_cooldown)
+                .any(|r| r.kind == MomentKind::RivalPitted && now - r.at_s < t.batch_s);
 
         let opening_lap = s.is_race() && s.lap <= 1;
         let stopped = s.under_fcy || s.phase.as_deref() == Some("stopped");
@@ -1534,17 +1576,26 @@ impl Session {
             || within(quiet.last_qa_finished_s, now, t.breathing_s);
         let handed_over =
             (self.handed_over).is_some_and(|(_, at, _)| within(Some(at), now, t.outcome_within_s));
-        let wait_batch = now - first < t.batch_s && !bypasses_batch;
-        let wait_cooldown = now < self.quiet_until_s && !bypasses_cooldown;
-        if busy || breathing || (handed_over && !supersedes) || wait_batch || wait_cooldown {
+        let wait_batch = (now - first < t.batch_s && !bypasses_batch) || pit_batch_wait;
+        if busy || breathing || (handed_over && !supersedes) || wait_batch {
             return None;
         }
-        let mut raised = std::mem::take(&mut self.waiting);
+        let mut raised = if in_cooldown {
+            let (bypassing, deferred) = std::mem::take(&mut self.waiting)
+                .into_iter()
+                .partition(|r| r.bypasses_cooldown);
+            self.waiting = deferred;
+            bypassing
+        } else {
+            std::mem::take(&mut self.waiting)
+        };
         // A warning goes alone: short, and nothing in it out of date while it waits for a straight.
         // The rest waits its turn.
         if raised.iter().any(|raised| raised.kind.warns(s, t)) {
-            (raised, self.waiting) =
-                (raised.into_iter()).partition(|raised| raised.kind.warns(s, t));
+            let (warns, rest): (Vec<_>, Vec<_>) =
+                raised.into_iter().partition(|raised| raised.kind.warns(s, t));
+            raised = warns;
+            self.waiting.extend(rest);
         }
         raised.sort_by_key(|raised| raised.kind);
         raised.truncate(MAX_KINDS);
@@ -3210,5 +3261,119 @@ mod tests {
                 "lap-only race must not fire FinalLapBattle early on zero clock: {m:?}"
             );
         }
+    }
+
+    #[test]
+    fn rival_leaving_watch_window_and_reentering_in_pits_does_not_fire_stale_call() {
+        let mut run = Run::new("lmu", "race");
+        run.s.lap = 10;
+        run.s.class_position = Some(5);
+        run.s.nearby_class_rivals = vec![NearbyRival {
+            rival: rival(42, "Drifter", 8.0).unwrap(),
+            class_position: 3,
+            ahead: true,
+        }];
+        assert!(run.tick().is_none());
+
+        // Rival drifts outside watch window (absent from sample)
+        run.s.nearby_class_rivals.clear();
+        assert!(run.tick().is_none());
+
+        // Rival re-enters watch window ALREADY inside the pit lane -> must NOT fire "just pitted"
+        let mut pitted_drifter = rival(42, "Drifter", 6.0).unwrap();
+        pitted_drifter.in_pit_lane = true;
+        run.s.nearby_class_rivals = vec![NearbyRival {
+            rival: pitted_drifter,
+            class_position: 3,
+            ahead: true,
+        }];
+        assert!(
+            run.wait(4).is_none(),
+            "car re-entering watch window already in pits must not fire stale RivalPitted"
+        );
+    }
+
+    #[test]
+    fn stale_cooldown_pack_stop_does_not_piggyback_or_expire_priority_one_stop() {
+        let mut run = Run::new("lmu", "race");
+        run.s.lap = 12;
+        run.s.class_position = Some(4);
+        run.s.rival_ahead = rival(10, "AheadCar", 1.2);
+        run.s.nearby_class_rivals = vec![NearbyRival {
+            rival: rival(20, "PackCar", 7.0).unwrap(),
+            class_position: 2,
+            ahead: true,
+        }];
+        // Put radio into 90 s cooldown by playing a moment first
+        run.s.session_time_s = 100.0;
+        assert!(run.tick().is_none());
+        // Trigger a quick PB or simulate quiet_until_s via an earlier RivalPitted played at t=100
+        run.s.rival_behind = rival(30, "BehindCar", 1.0);
+        assert!(run.tick().is_none());
+        run.s.rival_behind.as_mut().unwrap().in_pit_lane = true;
+        let first = run.wait(4).expect("initial P1 pit call");
+        run.played(&first);
+
+        // Now inside 90 s cooldown: at +5 s, PackCar (P2) pits -> held under cooldown
+        run.s.session_time_s += 5.0;
+        run.s.nearby_class_rivals[0].rival.in_pit_lane = true;
+        assert!(run.tick().is_none());
+
+        // 20 s later (still inside cooldown, well past batch_s = 1.5 s): AheadCar (P1) pits.
+        // Must NOT fire immediately on same tick (needs batch_s = 1.5 s) and must NOT piggyback
+        // the 20-second-old PackCar stop!
+        run.s.session_time_s += 20.0;
+        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+        assert!(
+            run.tick().is_none(),
+            "P1 pit must wait batch_s = 1.5 s even after stale cooldown-held P2 entry"
+        );
+        let m = run.wait(3).expect("P1 pit must fire after batch_s");
+        assert!(
+            m.summary.contains("AheadCar") && !m.summary.contains("PackCar") && !m.summary.contains("pack"),
+            "P1 pit call must not piggyback stale 20 s old pack stop: {}",
+            m.summary
+        );
+    }
+
+    #[test]
+    fn priority_one_stop_during_cooldown_does_not_flush_unrelated_chatter() {
+        let mut run = Run::new("lmu", "race");
+        run.s.lap = 12;
+        run.s.class_position = Some(3);
+        run.s.rival_ahead = rival(10, "AheadCar", 1.2);
+        run.s.rival_behind = rival(30, "BehindCar", 1.0);
+        assert!(run.tick().is_none());
+        // Enter 90 s cooldown via BehindCar pit
+        run.s.rival_behind.as_mut().unwrap().in_pit_lane = true;
+        let first = run.wait(4).expect("initial P1 call");
+        run.played(&first);
+
+        // Queue a non-bypassing PersonalBest during cooldown
+        run.s.session_time_s += 5.0;
+        run.s.best_lap_s = Some(90.0);
+        run.s.lap = 13;
+        run.s.last_lap = Some(LapPulse {
+            lap: 12,
+            time_s: Some(90.0),
+            invalid: Some(false),
+            green: true,
+        });
+        assert!(run.tick().is_none());
+
+        // 5 s later, AheadCar (P1) pits during cooldown: must NOT flush PersonalBest and must
+        // wait batch_s from AheadCar's own pit timestamp.
+        run.s.session_time_s += 5.0;
+        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+        assert!(
+            run.tick().is_none(),
+            "P1 pit must wait its own batch_s despite older queued PB"
+        );
+        let m = run.wait(3).expect("P1 pit must fire");
+        assert_eq!(
+            m.kinds,
+            vec![MomentKind::RivalPitted],
+            "cooldown-bypassing P1 pit must not flush unrelated queued chatter: {m:?}"
+        );
     }
 }

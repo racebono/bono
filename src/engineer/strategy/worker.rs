@@ -810,14 +810,22 @@ impl Worker {
                 .as_ref()
                 .map_or((0, false), |d| (d.body_severity, d.parts_detached));
             let stint_advanced = next_stint > self.our_stint;
-            let next_stint_start_lap = if live.our_stint_start_lap > 1 {
-                live.our_stint_start_lap
-            } else if next_stint == 1 {
+            let prev_stint_start = self.our_stint_start_lap;
+            let next_stint_start_lap = if next_stint == 1 {
                 1
             } else if stint_advanced {
-                live_lap.max(1)
+                // On box-before-S/F tracks, `our_pit_stops` rises in the pit box before the new
+                // `stints` row is written, so `live.our_stint_start_lap` still holds the prior
+                // stint's start lap on stint 2 -> 3+. Fall back to `live_lap` until it updates.
+                if live.our_stint_start_lap > 1 && live.our_stint_start_lap != prev_stint_start {
+                    live.our_stint_start_lap
+                } else {
+                    live_lap.max(1)
+                }
+            } else if live.our_stint_start_lap > 1 {
+                live.our_stint_start_lap
             } else {
-                self.our_stint_start_lap.max(1)
+                prev_stint_start.max(1)
             };
             let (orders_mutated, had_ignore_before_stop, damage_cleared, synced_orders) = {
                 let mut state = lock(&self.published.orders);
@@ -844,6 +852,9 @@ impl Worker {
                 (mutated, had_ignore, dmg_cleared, state.orders.clone())
             };
             self.our_stint_start_lap = next_stint_start_lap;
+            if next_stint_start_lap != prev_stint_start && !synced_orders.is_default() {
+                orders_reroot = true;
+            }
             if stint_advanced {
                 self.our_stint = next_stint;
                 orders_refit |= had_ignore_before_stop;
@@ -3244,6 +3255,50 @@ mod tests {
         assert!(
             handle.fuel_saving_active(),
             "saving phase on L8 must report fuel_saving_active() == true"
+        );
+    }
+
+    #[test]
+    fn stint_2_to_3_pre_sf_pit_box_does_not_keep_stale_stint_2_start_lap() {
+        let published = Arc::new(Published::default());
+        let mut worker = Worker::new(None, SearchConfig::default(), published.clone());
+
+        // Stint 2 started on lap 20.
+        let mut st2 = live("race", 2000.0, false);
+        st2.our_pit_stops = 1;
+        st2.our_stint_start_lap = 20;
+        st2.fit.cars[0].laps_completed = 24;
+        let mut inbox1 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(st2),
+                wakes: vec![],
+            },
+            &mut inbox1,
+        );
+        worker.step(inbox1);
+        assert_eq!(worker.our_stint, 2);
+        assert_eq!(worker.our_stint_start_lap, 20);
+
+        // Pit box on lap 40: pit_stops increments to 2 (Stint 3) BEFORE S/F creates the Stint 3
+        // row, so live.our_stint_start_lap is still 20. Worker must advance to lap 40, not stay 20!
+        let mut st3 = live("race", 3600.0, false);
+        st3.our_pit_stops = 2;
+        st3.our_stint_start_lap = 20;
+        st3.fit.cars[0].laps_completed = 39; // 1-based lap 40
+        let mut inbox2 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(st3),
+                wakes: vec![],
+            },
+            &mut inbox2,
+        );
+        worker.step(inbox2);
+        assert_eq!(worker.our_stint, 3);
+        assert_eq!(
+            worker.our_stint_start_lap, 40,
+            "stint 2->3 pre-S/F pit box must not retain stale stint 2 start lap 20"
         );
     }
 }

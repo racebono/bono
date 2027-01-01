@@ -138,6 +138,8 @@ impl StintFuelSchedule {
                 "phases must contain between 1 and {MAX_STINT_FUEL_PHASES} entries"
             ));
         }
+        let mut has_until_lap = false;
+        let mut has_stint_laps = false;
         for (idx, phase) in phases.iter().enumerate() {
             if matches!(phase.target, StintFuelTarget::Auto { .. }) {
                 return Err("auto mode is only allowed as a whole-stint target, not inside phases".into());
@@ -154,8 +156,13 @@ impl StintFuelSchedule {
                 | (false, Some(PhaseBound::StintLaps(0))) => {
                     return Err("phase lap bounds must be >= 1".into());
                 }
+                (false, Some(PhaseBound::UntilRaceLap(_))) => has_until_lap = true,
+                (false, Some(PhaseBound::StintLaps(_))) => has_stint_laps = true,
                 _ => {}
             }
+        }
+        if has_until_lap && has_stint_laps {
+            return Err("phases cannot mix until_lap and laps bounds".into());
         }
         if phases.len() == 1 {
             return Ok(Self::Constant(phases[0].target));
@@ -651,5 +658,27 @@ mod tests {
         let expected = 10.0 * 2.25 + 10.0 * 2.5;
         assert!((total - expected).abs() < 1e-9, "got {total}, expected {expected}");
         assert!((final_lap - 2.5).abs() < 1e-9, "got {final_lap}");
+    }
+
+    #[test]
+    fn phases_rejects_mixed_until_lap_and_stint_laps_bounds() {
+        let mixed = StintFuelSchedule::phases(vec![
+            FuelPhase {
+                target: StintFuelTarget::SavePct(8.0),
+                bound: Some(PhaseBound::UntilRaceLap(10)),
+            },
+            FuelPhase {
+                target: StintFuelTarget::SavePct(4.0),
+                bound: Some(PhaseBound::StintLaps(5)),
+            },
+            FuelPhase {
+                target: StintFuelTarget::Push,
+                bound: None,
+            },
+        ]);
+        assert!(
+            mixed.is_err(),
+            "mixing UntilRaceLap and StintLaps inside one schedule must be rejected"
+        );
     }
 }

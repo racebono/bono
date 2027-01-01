@@ -70,6 +70,10 @@ const TYRE_CHANGE_PRIOR_SD_S: f64 = 4.5;
 /// Prior probability that a non-repair rival stop targets a full tank (`room`) rather than an
 /// arbitrary partial/splash fill in `[0, room]`.
 const FULL_FILL_PRIOR_WEIGHT: f64 = 0.65;
+/// Prior weight on an unflagged extra stationary hold (e.g. AFK/penalty delay) beyond a full
+/// tank: negligible for normal stops (`|z| <= 5`), smoothly dominates extreme unflagged stops
+/// (`z > 6`) so burn inference is not pulled high by a quadratic tail or a discontinuity cliff.
+const HOLD_PRIOR_WEIGHT: f64 = 1e-6;
 /// Minimum stationary duration (s) for a `repaired = true` stop to use the upper-weighted
 /// post-repair fuel prior instead of a uniform `[0, cap]` reset.
 const REPAIR_FUEL_PRIOR_MIN_STOP_S: f64 = 20.0;
@@ -1253,28 +1257,28 @@ fn fill(stationary: f64, before: f64, cap: f64, changed: bool, costs: &PitCosts)
     };
     let sd = (var_rate + var_tyre).sqrt().max(MIN_FILL_SD_L);
     let room = (cap - before).max(0.0);
+    let norm_const = (sd * (2.0 * std::f64::consts::PI).sqrt()).ln();
+    let hold_scale = cap.max(MIN_FILL_SD_L);
+    let log_c3 = HOLD_PRIOR_WEIGHT.ln()
+        - hold_scale.ln()
+        - (added_obs - room).max(0.0) / hold_scale
+        + log_norm_cdf((added_obs - room) / sd);
     if room <= 1e-3 {
+        let log_c1 = log_normal(added_obs, Estimate { mean: 0.0, sd }) - norm_const;
         return Fill {
             added: 0.0,
-            log_likelihood: ll_tyre + log_phi(-added_obs / sd),
+            log_likelihood: ll_tyre + logsumexp2(log_c1, log_c3),
             var: 0.0,
         };
     }
-    let norm_const = (sd * (2.0 * std::f64::consts::PI).sqrt()).ln();
     let log_c1 = FULL_FILL_PRIOR_WEIGHT.ln()
         + log_normal(added_obs, Estimate { mean: room, sd })
         - norm_const;
-    if added_obs > room + 8.0 * sd {
-        return Fill {
-            added: room,
-            log_likelihood: ll_tyre + log_c1,
-            var: 0.0,
-        };
-    }
-    let log_p_in = log_phi_diff((room - added_obs) / sd, -added_obs / sd);
+    let log_p_in = log_norm_cdf_diff((room - added_obs) / sd, -added_obs / sd);
     let log_c2 = (1.0 - FULL_FILL_PRIOR_WEIGHT).ln() - room.max(MIN_FILL_SD_L).ln() + log_p_in;
-    let log_mix = logsumexp2(log_c1, log_c2);
-    let p_full_post = (log_c1 - log_mix).exp().clamp(0.0, 1.0);
+    let log_full = logsumexp2(log_c1, log_c3);
+    let log_mix = logsumexp2(log_full, log_c2);
+    let p_full_post = (log_full - log_mix).exp().clamp(0.0, 1.0);
     let mu_1 = room;
     let mu_2 = added_obs.clamp(0.0, room);
     let spread_2 = sd.min(room - mu_2).min(mu_2).max(0.0);
@@ -1646,14 +1650,58 @@ fn log_phi(z: f64) -> f64 {
     log_sigmoid(1.702 * z)
 }
 
-/// `ln(Φ(hi) - Φ(lo))` for `hi > lo` under the logistic CDF `Φ(z) = sigmoid(1.702 z)`,
-/// exact without tail cancellation: `sigmoid(b) - sigmoid(a) = (1 - e^{-(b-a)}) * sigmoid(b) * sigmoid(-a)`.
-fn log_phi_diff(hi: f64, lo: f64) -> f64 {
-    let delta = 1.702 * (hi - lo);
-    if delta <= 0.0 {
+/// Scaled complementary error function `erfcx(x) = exp(x^2) * erfc(x)` for `x >= 0`.
+/// Uses Abramowitz & Stegun 7.1.26 for `x < 2` and the Laplace continued fraction for `x >= 2`,
+/// remaining finite and accurate across the entire real half-line without tail underflow.
+fn erfcx(x: f64) -> f64 {
+    let x = x.max(0.0);
+    if x < 2.0 {
+        let t = 1.0 / (1.0 + 0.3275911 * x);
+        t * (0.254829592
+            + t * (-0.284496736
+                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+    } else {
+        let mut cf = x;
+        for k in (1..=20).rev() {
+            cf = x + (0.5 * k as f64) / cf;
+        }
+        0.5 * std::f64::consts::FRAC_2_SQRT_PI / cf
+    }
+}
+
+/// `ln Φ(z)` for the standard normal CDF with true Gaussian tail decay (no underflow far out).
+fn log_norm_cdf(z: f64) -> f64 {
+    if z <= 0.0 {
+        let x = -z * std::f64::consts::FRAC_1_SQRT_2;
+        -std::f64::consts::LN_2 - 0.5 * z * z + erfcx(x).max(f64::MIN_POSITIVE).ln()
+    } else {
+        let x = z * std::f64::consts::FRAC_1_SQRT_2;
+        let tail = 0.5 * (-0.5 * z * z).exp() * erfcx(x);
+        (-tail.min(1.0 - f64::EPSILON)).ln_1p()
+    }
+}
+
+/// `ln(Φ(hi) - Φ(lo))` for `hi > lo` under the standard normal CDF, cancellation-free in both
+/// tails and across `0`.
+fn log_norm_cdf_diff(hi: f64, lo: f64) -> f64 {
+    if hi <= lo {
         return f64::NEG_INFINITY;
     }
-    (-(-delta).exp_m1()).ln() + log_phi(hi) + log_phi(-lo)
+    if lo >= 0.0 {
+        return log_norm_cdf_diff(-lo, -hi);
+    }
+    if hi <= 0.0 {
+        let lhi = log_norm_cdf(hi);
+        let llo = log_norm_cdf(lo);
+        let d = llo - lhi;
+        if d >= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        lhi + (-d.exp_m1()).ln()
+    } else {
+        let p_out = log_norm_cdf(-hi).exp() + log_norm_cdf(lo).exp();
+        (-p_out.min(1.0 - f64::EPSILON)).ln_1p()
+    }
 }
 
 fn logsumexp2(a: f64, b: f64) -> f64 {
@@ -8251,5 +8299,91 @@ mod tests {
             "brief <20 s repair should keep uniform [0, cap] prior (~37.5 L), got {}",
             hf_brief.fuel.now.mean
         );
+    }
+
+    #[test]
+    fn fill_is_smooth_at_room_zero_and_above_8_sd_without_tail_inversion() {
+        let costs = PitCosts {
+            lane_loss_s: 32.0,
+            lane_loss_sd_s: 2.0,
+            lane_loss_same_class_stops: 1,
+            refuel_rate_l_per_s: 1.71,
+            refuel_rate_sd_l_per_s: 0.083,
+            energy_rate_pct_per_s: 2.5,
+            tyre_change_s: 18.5,
+            tyre_change_sd_s: 4.68,
+            tyres_after_fuel: true,
+            repair_s_per_severity: 10.0,
+            min_stop_s: None,
+        };
+        // 1. Continuity across room = 0.0 -> 0.002 (no scale mismatch jump)
+        let f0 = fill(20.0, 75.0, 75.0, false, &costs);
+        let f_eps = fill(20.0, 74.998, 75.0, false, &costs);
+        assert!(
+            (f0.log_likelihood - f_eps.log_likelihood).abs() < 0.05,
+            "room -> 0+ must be continuous: room=0 ll={} vs room=0.002 ll={}",
+            f0.log_likelihood,
+            f_eps.log_likelihood
+        );
+
+        // 2. No discontinuity cliff across added_obs ~= room + 8*sd on a 115 s stop
+        let f_b0 = fill(115.0, 0.0, 75.0, true, &costs);
+        let f_b2 = fill(115.0, 2.0, 75.0, true, &costs);
+        assert!(
+            (f_b0.log_likelihood - f_b2.log_likelihood).abs() < 1.0,
+            "must have no 8*sd cliff between before=0 ({}) and before=2 ({})",
+            f_b0.log_likelihood,
+            f_b2.log_likelihood
+        );
+
+        // 3. Rabin 56.5 s stop under changed=false (z ~= 5.04): full fill must beat partial
+        // (p_full_post near 1.0, added near room) and changed=true must decisively beat changed=false.
+        let rabin_chg = fill(56.5, 2.0, 75.0, true, &costs);
+        let rabin_keep = fill(56.5, 2.0, 75.0, false, &costs);
+        assert!(
+            rabin_keep.added > 72.0,
+            "stop longer than full tank must keep added near room (73 L), got {}",
+            rabin_keep.added
+        );
+        assert!(
+            rabin_chg.log_likelihood - rabin_keep.log_likelihood > 10.0,
+            "changed=true ({}) must strongly beat changed=false ({}) on 56.5 s stop",
+            rabin_chg.log_likelihood,
+            rabin_keep.log_likelihood
+        );
+    }
+
+    #[test]
+    fn hidden_fuel_unrepaired_long_stop_does_not_bias_burn_high() {
+        let costs = PitCosts {
+            lane_loss_s: 32.0,
+            lane_loss_sd_s: 2.0,
+            lane_loss_same_class_stops: 1,
+            refuel_rate_l_per_s: 1.71,
+            refuel_rate_sd_l_per_s: 0.083,
+            energy_rate_pct_per_s: 2.5,
+            tyre_change_s: 18.5,
+            tyre_change_sd_s: 4.68,
+            tyres_after_fuel: true,
+            repair_s_per_severity: 10.0,
+            min_stop_s: None,
+        };
+        for stationary_s in [115.0, 150.0, 187.9] {
+            let long_stop = stop(7, 27, stationary_s, "Medium", "Medium");
+            let hf = hidden_fuel(
+                &[&long_stop],
+                0,
+                27,
+                75.0,
+                Estimate { mean: 75.0, sd: 1.0 },
+                Estimate { mean: 2.50, sd: 0.10 },
+                &costs,
+            );
+            assert!(
+                hf.fuel.burn_per_lap.mean < 2.56,
+                "unrepaired {stationary_s} s stop must not pull burn high (got {:.3} L/lap vs 2.50 prior)",
+                hf.fuel.burn_per_lap.mean
+            );
+        }
     }
 }
