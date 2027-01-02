@@ -6,7 +6,7 @@ use super::{
     *,
 };
 use crate::engineer::commentary::pulse::{
-    CornerLoss, HotSpot, LapPulse, LiveTyrePulse, OffTrackLoss, PulseSample, Rival,
+    CornerLoss, HotSpot, LapPulse, LiveTyrePulse, NearbyRival, OffTrackLoss, PulseSample, Rival,
 };
 use crate::engineer::scheduler::STOPPED_SPEED_MPS;
 
@@ -89,9 +89,25 @@ pub fn pulse_sample(
     };
     let (last_lap, live_tyres, worst_repeated_corner) = last_lap.unwrap_or_default();
     let place = r.i("class_position");
-    let rival = |offset: i64| match place {
+    let rival_at = |offset: i64| match place {
         Some(place) => rival(conn, class.as_deref(), place + offset),
         None => Ok(None),
+    };
+    let rival_ahead = rival_at(-1)?;
+    let rival_behind = rival_at(1)?;
+    let (class_leader, on_lead_lap) = match place {
+        Some(p) if p >= 3 => class_leader_with_lead_lap(conn, class.as_deref())?,
+        _ => (None, Some(true)),
+    };
+    let excluded = [
+        Some(vehicle),
+        rival_ahead.as_ref().map(|r| r.vehicle),
+        rival_behind.as_ref().map(|r| r.vehicle),
+        class_leader.as_ref().map(|r| r.vehicle),
+    ];
+    let nearby_class_rivals = match place {
+        Some(p) => nearby_pack_rivals(conn, class.as_deref(), p, &excluded)?,
+        None => Vec::new(),
     };
     let max_laps = r
         .i("max_laps")
@@ -133,8 +149,11 @@ pub fn pulse_sample(
             [&class],
         )?
         .flatten(),
-        rival_ahead: rival(-1)?,
-        rival_behind: rival(1)?,
+        rival_ahead,
+        rival_behind,
+        class_leader,
+        on_lead_lap,
+        nearby_class_rivals,
         track_limit_points_left: r.i("track_limit_points_left"),
         incident_points: r.f("incident_points"),
         max_incident_points: r.f("max_incident_points"),
@@ -376,6 +395,26 @@ fn corner_name(name: Option<&str>) -> String {
     name.strip_prefix("unnamed ").unwrap_or(name).to_owned()
 }
 
+/// Fetch margin (s) over `CommentaryThresholds::pack_pit_gap_s` (10 s) so `PulseTracker` owns
+/// the exact cutoff.
+const NEARBY_PACK_FETCH_GAP_S: f64 = 15.0;
+
+fn rival_from_row(r: &Row) -> Option<Rival> {
+    let name = match (r.text("driver"), r.text("car_number")) {
+        (Some(driver), _) => driver.to_owned(),
+        (None, Some(number)) => format!("car {number}"),
+        (None, None) => r.text("team").unwrap_or("the rival").to_owned(),
+    };
+    Some(Rival {
+        vehicle: r.i("vehicle_id")?,
+        name,
+        gap_s: r.f("gap"),
+        in_pit_lane: r.b("in_pit_lane"),
+        pit_stops: r.i("pit_stops").unwrap_or(0),
+        compound: compound_label(r.text("front_compound"), r.text("rear_compound")),
+    })
+}
+
 /// The other car at `place` in the player's class
 fn rival(conn: &Connection, class: Option<&str>, place: i64) -> rusqlite::Result<Option<Rival>> {
     let rival = row(
@@ -387,21 +426,66 @@ fn rival(conn: &Connection, class: Option<&str>, place: i64) -> rusqlite::Result
          FROM cars_now c WHERE c.is_player = 0 AND c.vehicle_class IS ? AND c.class_position = ?",
         params![class, place],
     )?;
-    Ok(rival.and_then(|r| {
-        let name = match (r.text("driver"), r.text("car_number")) {
-            (Some(driver), _) => driver.to_owned(),
-            (None, Some(number)) => format!("car {number}"),
-            (None, None) => r.text("team").unwrap_or("the rival").to_owned(),
-        };
-        Some(Rival {
-            vehicle: r.i("vehicle_id")?,
-            name,
-            gap_s: r.f("gap"),
-            in_pit_lane: r.b("in_pit_lane"),
-            pit_stops: r.i("pit_stops").unwrap_or(0),
-            compound: compound_label(r.text("front_compound"), r.text("rear_compound")),
+    Ok(rival.as_ref().and_then(rival_from_row))
+}
+
+/// Class leader (P1) plus whether the player is on the class leader's lead lap (`race_laps_to_player == 0`).
+fn class_leader_with_lead_lap(
+    conn: &Connection,
+    class: Option<&str>,
+) -> rusqlite::Result<(Option<Rival>, Option<bool>)> {
+    let r = row(
+        conn,
+        "SELECT c.vehicle_id, c.car_number, c.team, ABS(c.race_gap_to_player_s) AS gap, \
+         c.race_laps_to_player, c.in_pit_lane, c.pit_stops, c.front_compound, c.rear_compound, \
+         (SELECT d.name FROM drivers_now d WHERE d.vehicle_id = c.vehicle_id \
+         ORDER BY d.last_seen_s DESC LIMIT 1) AS driver \
+         FROM cars_now c WHERE c.is_player = 0 AND c.vehicle_class IS ? AND c.class_position = 1",
+        params![class],
+    )?;
+    let on_lead_lap = r
+        .as_ref()
+        .and_then(|row| row.i("race_laps_to_player"))
+        .map(|laps| laps == 0);
+    Ok((r.as_ref().and_then(rival_from_row), on_lead_lap))
+}
+
+/// Non-adjacent same-class rivals within [`NEARBY_PACK_FETCH_GAP_S`] of the player.
+fn nearby_pack_rivals(
+    conn: &Connection,
+    class: Option<&str>,
+    player_place: i64,
+    excluded: &[Option<i64>],
+) -> rusqlite::Result<Vec<NearbyRival>> {
+    let list = rows(
+        conn,
+        "SELECT c.vehicle_id, c.class_position, c.car_number, c.team, \
+         ABS(c.race_gap_to_player_s) AS gap, c.in_pit_lane, c.pit_stops, \
+         c.front_compound, c.rear_compound, \
+         (SELECT d.name FROM drivers_now d WHERE d.vehicle_id = c.vehicle_id \
+         ORDER BY d.last_seen_s DESC LIMIT 1) AS driver \
+         FROM cars_now c WHERE c.is_player = 0 AND c.vehicle_class IS ? \
+         AND c.race_gap_to_player_s IS NOT NULL \
+         AND ABS(c.race_gap_to_player_s) <= ? \
+         ORDER BY c.class_position ASC",
+        params![class, NEARBY_PACK_FETCH_GAP_S],
+    )?;
+    Ok(list
+        .iter()
+        .filter_map(|r| {
+            let vid = r.i("vehicle_id")?;
+            if excluded.contains(&Some(vid)) {
+                return None;
+            }
+            let pos = r.i("class_position")?;
+            let rival = rival_from_row(r)?;
+            Some(NearbyRival {
+                rival,
+                class_position: pos,
+                ahead: pos < player_place,
+            })
         })
-    }))
+        .collect())
 }
 
 /// Whether the player is on a flying lap in qualifying, which nothing should disturb
@@ -833,5 +917,44 @@ mod tests {
             worst_repeated_corner(&conn, 1, 5).unwrap().map(|c| c.turn),
             Some(2)
         );
+    }
+
+    #[test]
+    fn pulse_sample_populates_class_leader_and_nearby_pack_rivals() {
+        let conn = tables();
+        // Add P5 (6 s behind, in pack) and P6 (22 s behind, outside fetch window)
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player, vehicle_class, class_position, position, \
+                 qualifying_position, lap, laps_completed, best_lap_s, race_gap_to_player_s, \
+                 race_laps_to_player, track_gap_to_player_s, in_pit_lane, pit_stops, car_number, \
+                 finish_status, speed_kmh, position_estimated) VALUES \
+                 (5, 0, 'GT3', 5, 7, 8, 6, 5, 101.0, -6.0, 0, -6.0, 0, 0, '55', 'none', 200, 0), \
+                 (6, 0, 'GT3', 6, 8, 9, 6, 5, 101.5, -22.0, 0, -22.0, 0, 0, '66', 'none', 200, 0);
+             UPDATE cars_now SET race_laps_to_player = 0 WHERE vehicle_id = 4;",
+        )
+        .unwrap();
+        let mut watch = PulseWatch::default();
+        let sample = pulse_sample(&conn, &mut watch, 1, Some(&LAST), false)
+            .unwrap()
+            .unwrap();
+        // Player is P3: class_leader is P1 (vehicle 4), on_lead_lap is Some(true)
+        assert_eq!(sample.class_leader.as_ref().map(|r| r.vehicle), Some(4));
+        assert_eq!(sample.on_lead_lap, Some(true));
+        // Nearby pack rivals holds P5 (vehicle 5) only — excludes player (1), P2 (2), P4 (3), P1 (4), and >15s P6 (6)
+        assert_eq!(sample.nearby_class_rivals.len(), 1);
+        assert_eq!(sample.nearby_class_rivals[0].rival.vehicle, 5);
+        assert_eq!(sample.nearby_class_rivals[0].class_position, 5);
+        assert!(!sample.nearby_class_rivals[0].ahead);
+
+        // When player is P2, class_leader is None (P1 is already rival_ahead)
+        conn.execute_batch(
+            "UPDATE cars_now SET class_position = 2 WHERE vehicle_id = 1; \
+             UPDATE cars_now SET class_position = 3 WHERE vehicle_id = 2;",
+        )
+        .unwrap();
+        let sample_p2 = pulse_sample(&conn, &mut watch, 1, Some(&LAST), false)
+            .unwrap()
+            .unwrap();
+        assert!(sample_p2.class_leader.is_none());
     }
 }

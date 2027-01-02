@@ -504,7 +504,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
          AS finished_or_retired, \
          EXISTS (SELECT 1 FROM wheels_now w WHERE w.vehicle_id = c.vehicle_id \
          AND (w.flat OR w.detached)) AS tire_flat_or_detached, \
-         s.fuel_l, s.energy_left_pct, s.lap_fraction, s.laps_needed \
+         s.start_lap AS stint_start_lap, s.fuel_l, s.energy_left_pct, s.lap_fraction, s.laps_needed \
          FROM race_state r JOIN cars_now c ON c.is_player = 1 \
          LEFT JOIN stints s ON s.stint_id = c.current_stint_id",
         [],
@@ -534,6 +534,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
         track_limit_points_left: count("track_limit_points_left"),
         in_pit_window: r.b("in_pit_window"),
         pit_stops: count("pit_stops").unwrap_or(0),
+        stint_start_lap: count("stint_start_lap").unwrap_or(1).max(1),
         front_compound: r
             .text("front_compound")
             .filter(|s| !s.is_empty())
@@ -20072,6 +20073,7 @@ mod tests {
         let plan = FuelPlan::build(FuelPlanInput {
             at_s: 4000.0,
             root_lap: 42,
+            root_stint_start_lap: 25,
             root_pit_stops: 1,
             uses_energy: false,
             tank_capacity: 75.0,
@@ -20126,6 +20128,7 @@ mod tests {
         let plan = FuelPlan::build(FuelPlanInput {
             at_s: 4000.0,
             root_lap: 42,
+            root_stint_start_lap: 25,
             root_pit_stops: 1,
             uses_energy: false,
             tank_capacity: 75.0,

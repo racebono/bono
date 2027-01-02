@@ -10,7 +10,7 @@ use super::{
     },
     fuel_tracker::{
         FuelSaveCue, FuelSaveDropKind, FuelSaveEvent, FuelSaveState, FuelSaveTracker,
-        FuelTrackerTick, LapFeedback,
+        FuelTrackerTick, LapFeedback, PhaseCueHint,
     },
     orders::DriverStrategyOrders,
     search::{PlanSummary, StopForecast, StopTyreAction, StrategySnapshot},
@@ -99,6 +99,7 @@ pub enum OneShotCallTag {
     FuelTargetBanked { stint: u32 },
     FuelAborted { stint: u32 },
     WeakSaveOrder { stint: u32 },
+    FuelPhaseTransition { stint: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -139,6 +140,10 @@ pub enum FuelSaveSpeechKind {
         active_save_pct: f64,
         order_stops_mean: f64,
         offered_stops_mean: f64,
+    },
+    PhaseTransition {
+        lap: u32,
+        next_cue: Option<FuelSaveCue>,
     },
 }
 
@@ -780,7 +785,8 @@ impl StrategyController {
             | OneShotCallTag::FuelProposed { stint }
             | OneShotCallTag::FuelTargetBanked { stint }
             | OneShotCallTag::FuelAborted { stint }
-            | OneShotCallTag::WeakSaveOrder { stint } => stint == current_stint,
+            | OneShotCallTag::WeakSaveOrder { stint }
+            | OneShotCallTag::FuelPhaseTransition { stint } => stint == current_stint,
         };
         if !stint_matches {
             return false;
@@ -812,6 +818,10 @@ impl StrategyController {
             OneShotCallTag::WeakSaveOrder { .. } => {
                 self.fuel_tracker
                     .rearm_dropped(FuelSaveDropKind::WeakSaveOrder);
+            }
+            OneShotCallTag::FuelPhaseTransition { .. } => {
+                self.fuel_tracker
+                    .rearm_dropped(FuelSaveDropKind::PhaseTransition);
             }
         }
         true
@@ -1589,6 +1599,8 @@ impl StrategyController {
                                     if !super::fuel_tracker::goal_blocked_by_push(
                                         &tick.orders,
                                         new_stint,
+                                        tick.race.lap.max(1),
+                                        1,
                                         *goal,
                                     ) && super::fuel_tracker::usable_save_pct(
                                         plan,
@@ -1645,6 +1657,8 @@ impl StrategyController {
                                             if super::fuel_tracker::goal_blocked_by_push(
                                                 &tick.orders,
                                                 new_stint,
+                                                tick.race.lap.max(1),
+                                                1,
                                                 goal,
                                             ) =>
                                         {
@@ -1948,7 +1962,13 @@ impl StrategyController {
                     || self
                         .fuel_tracker
                         .stays_quiet_in(1, tick.orders.accept_save_plan)
-                    || super::fuel_tracker::goal_blocked_by_push(&tick.orders, 1, *goal)
+                    || super::fuel_tracker::goal_blocked_by_push(
+                        &tick.orders,
+                        1,
+                        tick.race.lap.max(1),
+                        tick.race.lap.max(1),
+                        *goal,
+                    )
                     || !matches!(
                         goal,
                         SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash
@@ -1962,7 +1982,14 @@ impl StrategyController {
                 {
                     return None;
                 }
-                let pct = plan.save_pct_for(1);
+                let lap = tick.race.lap.max(1);
+                let cur = plan.save_pct_at(1, lap, lap);
+                let pct = if cur > 0.1 {
+                    cur
+                } else {
+                    plan.first_saving_phase(1, lap, lap, 1)
+                        .map_or(0.0, |(_, p)| p)
+                };
                 (pct.is_finite() && pct > 0.1).then_some((pct, adv.expected.stops_mean))
             });
             if let Some((pct, adv_stops)) = save_option {
@@ -2005,6 +2032,7 @@ impl StrategyController {
         let ft_tick = FuelTrackerTick {
             epoch: tick.epoch,
             lap: tick.race.lap,
+            stint_start_lap: tick.race.stint_start_lap.max(1),
             pit_stops: tick.race.pit_stops,
             in_pit_lane: tick.race.in_pit_lane,
             finished_or_retired: tick.race.finished_or_retired,
@@ -2234,6 +2262,25 @@ impl StrategyController {
                                 None,
                             )
                             .with_one_shot(OneShotCallTag::WeakSaveOrder { stint }),
+                        ));
+                    }
+                }
+                FuelSaveEvent::PhaseTransition { lap, next_cue } => {
+                    if speak_fuel {
+                        let stint = tick.race.pit_stops.saturating_add(1);
+                        events.push(ControllerEvent::Speak(
+                            self.speech(
+                                tick,
+                                StrategySpeechKind::FuelSave(FuelSaveSpeechKind::PhaseTransition {
+                                    lap,
+                                    next_cue,
+                                }),
+                                CallPriority::Normal,
+                                CallDeadline::AfterLaps(2),
+                                vec![InvalidateTag::OurPitStop],
+                                None,
+                            )
+                            .with_one_shot(OneShotCallTag::FuelPhaseTransition { stint }),
                         ));
                     }
                 }
@@ -2481,16 +2528,52 @@ fn fuel_save_fallback_text(kind: &FuelSaveSpeechKind, lang: &str) -> String {
     match kind {
         FuelSaveSpeechKind::Initiate(cue) => {
             let pct = fmt_pct_for_tts(cue.save_pct, lang);
-            let base = match localize_zones_for_tts(&cue.zones, lang) {
+            if matches!(cue.phase_hint, Some(PhaseCueHint::PushForNow)) {
+                return t!("radio.fuel_save_push_then_save": lang, pct = pct);
+            }
+            let mut base = match localize_zones_for_tts(&cue.zones, lang) {
                 Some(zones) => t!("radio.fuel_save_initiate": lang, pct = pct, zones = zones),
                 None => t!("radio.fuel_save_initiate_no_zones": lang, pct = pct),
             };
+            if let Some(PhaseCueHint::UntilLap(lap)) = cue.phase_hint {
+                base.push(' ');
+                base.push_str(&t!("radio.fuel_save_until_lap_suffix": lang, lap = lap));
+            }
             append_fuel_cue_suffixes(base, cue, lang)
         }
         FuelSaveSpeechKind::Propose(cue) => {
             let pct = fmt_pct_for_tts(cue.save_pct, lang);
-            t!("radio.fuel_save_propose": lang, pct = pct)
+            let mut base = t!("radio.fuel_save_propose": lang, pct = pct);
+            match cue.phase_hint {
+                Some(PhaseCueHint::PushForNow) => {
+                    base.push(' ');
+                    base.push_str(&t!("radio.fuel_save_push_then_save": lang, pct = pct));
+                }
+                Some(PhaseCueHint::UntilLap(lap)) => {
+                    base.push(' ');
+                    base.push_str(&t!("radio.fuel_save_until_lap_suffix": lang, lap = lap));
+                }
+                None => {}
+            }
+            base
         }
+        FuelSaveSpeechKind::PhaseTransition { lap, next_cue } => match next_cue {
+            None => t!("radio.fuel_save_phase_push": lang, lap = lap),
+            Some(cue) => {
+                let pct = fmt_pct_for_tts(cue.save_pct, lang);
+                let mut base = match localize_zones_for_tts(&cue.zones, lang) {
+                    Some(zones) => {
+                        t!("radio.fuel_save_phase_save": lang, lap = lap, pct = pct, zones = zones)
+                    }
+                    None => t!("radio.fuel_save_phase_save_no_zones": lang, lap = lap, pct = pct),
+                };
+                if let Some(PhaseCueHint::UntilLap(until)) = cue.phase_hint {
+                    base.push(' ');
+                    base.push_str(&t!("radio.fuel_save_until_lap_suffix": lang, lap = until));
+                }
+                append_fuel_cue_suffixes(base, cue, lang)
+            }
+        },
         FuelSaveSpeechKind::OnTarget(_) => t!("radio.fuel_save_on_target": lang).to_owned(),
         FuelSaveSpeechKind::OverSavingEaseOff(cue) => {
             let pct = fmt_pct_for_tts(cue.save_pct, lang);
@@ -2591,14 +2674,26 @@ fn fuel_save_moment_text(kind: &FuelSaveSpeechKind) -> String {
                 SaveGoal::BridgeToEvent => "bridge to the target stop",
                 SaveGoal::DriverOrder => "hit the driver fuel target",
             };
+            if matches!(cue.phase_hint, Some(PhaseCueHint::PushForNow)) {
+                return format!(
+                    "Fuel saving initiated for stint {} to {goal}: push flat out for now, then save {:.1}% (target {:.2} {unit}) later in the stint. Do NOT ask the pilot to lift yet.",
+                    cue.stint, cue.save_pct, cue.target_burn,
+                );
+            }
             let zones = fmt_zones(&cue.zones);
             let zone_clause = if zones.is_empty() {
                 String::new()
             } else {
                 format!(" Lift at {zones}.")
             };
+            let until_clause = match cue.phase_hint {
+                Some(PhaseCueHint::UntilLap(lap)) => {
+                    format!(" Save until lap {lap}, then free to push.")
+                }
+                _ => String::new(),
+            };
             format!(
-                "Fuel saving initiated for stint {} to {goal}: save {:.1}% (target {:.2} {unit}).{zone_clause}{}",
+                "Fuel saving initiated for stint {} to {goal}: save {:.1}% (target {:.2} {unit}).{until_clause}{zone_clause}{}",
                 cue.stint,
                 cue.save_pct,
                 cue.target_burn,
@@ -2610,8 +2705,20 @@ fn fuel_save_moment_text(kind: &FuelSaveSpeechKind) -> String {
                 .gain_s
                 .map(|g| format!(" (~{g:.0} s gain)"))
                 .unwrap_or_default();
+            let phase_clause = match cue.phase_hint {
+                Some(PhaseCueHint::PushForNow) => {
+                    " Plan is to push flat out for now, then save later in the stint."
+                }
+                Some(PhaseCueHint::UntilLap(lap)) => {
+                    return format!(
+                        "Fuel-saving offer for stint {}: saving {:.1}% until lap {lap} then pushing cuts a stop{gain}. Ask if the pilot wants to save fuel; push plan stays active until confirmed.",
+                        cue.stint, cue.save_pct
+                    );
+                }
+                None => "",
+            };
             format!(
-                "Fuel-saving offer for stint {}: saving {:.1}% cuts a stop{gain}. Ask if the pilot wants to save fuel; push plan stays active until confirmed.",
+                "Fuel-saving offer for stint {}: saving {:.1}% cuts a stop{gain}.{phase_clause} Ask if the pilot wants to save fuel; push plan stays active until confirmed.",
                 cue.stint, cue.save_pct
             )
         }
@@ -2701,6 +2808,28 @@ fn fuel_save_moment_text(kind: &FuelSaveSpeechKind) -> String {
         } => format!(
             "Active saving order ({active_save_pct:.1}%) still averages {order_stops_mean:.1} stops versus {offered_stops_mean:.1} stops on the offered saving plan. Warn the pilot once that the current saving target is too small to cut the extra stop."
         ),
+        FuelSaveSpeechKind::PhaseTransition { lap, next_cue } => match next_cue {
+            None => format!("Lap {lap} phase transition: fuel-saving phase complete, pilot is free to push."),
+            Some(cue) => {
+                let zones = fmt_zones(&cue.zones);
+                let zone_clause = if zones.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Lift at {zones}.")
+                };
+                let until_clause = match cue.phase_hint {
+                    Some(PhaseCueHint::UntilLap(until)) => {
+                        format!(" Save until lap {until}, then free to push.")
+                    }
+                    _ => String::new(),
+                };
+                format!(
+                    "Lap {lap} phase transition: switch to saving {:.1}%.{until_clause}{zone_clause}{}",
+                    cue.save_pct,
+                    extras(cue)
+                )
+            }
+        },
     }
 }
 
@@ -3815,6 +3944,7 @@ mod tests {
                     motor_map_step_up: false,
                     short_shift_rpm: None,
                     gain_s: None,
+                    phase_hint: None,
                 },
                 actual_save_pct: 5.0,
                 margin_laps: Some(0.3),
@@ -3835,6 +3965,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: Some(24.0),
+                phase_hint: None,
             })),
             StrategySpeechKind::PitPrepFailed {
                 fields: vec!["tyres".into()],
@@ -3854,6 +3985,7 @@ mod tests {
                 motor_map_step_up: true,
                 short_shift_rpm: Some(6800),
                 gain_s: Some(15.0),
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Initiate(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -3865,6 +3997,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: Some(15.0),
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Propose(FuelSaveCue {
                 goal: SaveGoal::CutStopAcrossRace,
@@ -3876,6 +4009,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: Some(14.0),
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OnTarget(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -3887,6 +4021,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: None,
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OverSavingEaseOff(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -3898,6 +4033,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: None,
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OverSavingDropZone(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -3914,6 +4050,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: None,
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::UnderSavingTrying(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -3930,6 +4067,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: Some(6800),
                 gain_s: None,
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::SilentIgnoreNudge(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -3941,6 +4079,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: None,
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::SilentIgnoreBackoff),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::TargetBanked),
@@ -4291,6 +4430,7 @@ mod tests {
                     motor_map_step_up: false,
                     short_shift_rpm: None,
                     gain_s: None,
+                    phase_hint: None,
                 },
                 actual_save_pct: 5.0,
                 margin_laps: Some(0.3),
@@ -4311,6 +4451,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: Some(24.0),
+                phase_hint: None,
             })),
             StrategySpeechKind::PitPrepFailed {
                 fields: vec!["fuel".into(), "tyres".into()],
@@ -4341,6 +4482,7 @@ mod tests {
                 motor_map_step_up: true,
                 short_shift_rpm: Some(6800),
                 gain_s: Some(15.0),
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Propose(FuelSaveCue {
                 goal: SaveGoal::CutStopAcrossRace,
@@ -4352,6 +4494,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: Some(12.0),
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OnTarget(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -4363,6 +4506,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: None,
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OverSavingEaseOff(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -4374,6 +4518,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: None,
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OverSavingDropZone(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -4390,6 +4535,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: None,
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::UnderSavingTrying(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -4406,6 +4552,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: Some(6800),
                 gain_s: None,
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::SilentIgnoreNudge(FuelSaveCue {
                 goal: SaveGoal::SkipFinalSplash,
@@ -4417,6 +4564,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: None,
+                phase_hint: None,
             })),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::SilentIgnoreBackoff),
             StrategySpeechKind::FuelSave(FuelSaveSpeechKind::TargetBanked),
@@ -5912,6 +6060,7 @@ mod tests {
                 motor_map_step_up: false,
                 short_shift_rpm: None,
                 gain_s: None,
+                phase_hint: None,
             };
             let fb = fuel_save_fallback_text(&FuelSaveSpeechKind::Initiate(cue.clone()), lang);
             assert!(
@@ -6713,7 +6862,7 @@ mod tests {
         let mut s1 = base_tick(30);
         s1.orders
             .stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0));
+            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0).into());
         let _ = ctrl.tick(&s1);
 
         // Pit stop completes into Stint 2 (stint 1 cleared by orders.on_pit_stop_finished(2)).
@@ -6758,14 +6907,14 @@ mod tests {
         let mut in_pit2 = base_tick(45);
         in_pit2.race.pit_stops = 1;
         in_pit2.race.in_pit_lane = true;
-        in_pit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push;
+        in_pit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push.into();
         let _ = ctrl.tick(&in_pit2);
 
         let mut exit2 = base_tick(46);
         exit2.race.pit_stops = 2;
         exit2.race.in_pit_lane = false;
         exit2.race.session_time_s = 4600.0;
-        exit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push;
+        exit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push.into();
         // Exercise the PIT_EXIT_BRIEF_WAIT_S fallback when no post-stop strategy snapshot arrives.
         assert!(ctrl.tick(&exit2).is_empty());
         exit2.race.session_time_s = 4600.0 + PIT_EXIT_BRIEF_WAIT_S;
@@ -7253,8 +7402,8 @@ mod tests {
         s1.race.body_damage = 2;
         s1.orders
             .stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0));
-        s1.orders.final_stint_fuel = Some(super::super::orders::StintFuelTarget::Push);
+            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0).into());
+        s1.orders.final_stint_fuel = Some(super::super::orders::StintFuelTarget::Push.into());
         let _ = ctrl.tick(&s1);
 
         // Enter pit lane at t = 3080.
@@ -7299,7 +7448,7 @@ mod tests {
         exit_no_snap.race.session_time_s = 3121.0;
         exit_no_snap.race.pit_stops = 1;
         exit_no_snap.race.in_pit_lane = false;
-        exit_no_snap.orders.final_stint_fuel = Some(super::super::orders::StintFuelTarget::Push);
+        exit_no_snap.orders.final_stint_fuel = Some(super::super::orders::StintFuelTarget::Push.into());
         let ev_no_snap = ctrl.tick(&exit_no_snap);
         assert!(
             !ev_no_snap.iter().any(|e| matches!(
@@ -7388,7 +7537,7 @@ mod tests {
         s1.race.body_damage = 2;
         s1.orders
             .stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0));
+            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0).into());
         let ev1 = ctrl.tick(&s1);
         assert!(ev1.iter().any(|e| matches!(
             e,
@@ -8856,7 +9005,7 @@ mod tests {
         let mut s1 = base_tick(28);
         s1.orders
             .stint_fuel
-            .insert(1, super::super::orders::StintFuelTarget::SavePct(3.9));
+            .insert(1, super::super::orders::StintFuelTarget::SavePct(3.9).into());
         let _ = ctrl.tick(&s1);
 
         let mut in_pit = base_tick(29);
@@ -9448,7 +9597,7 @@ mod tests {
         let mut ctrl = StrategyController::new(ProactiveThresholds::default());
         let mut orders = DriverStrategyOrders {
             accept_save_plan: true,
-            final_stint_fuel: Some(super::super::orders::StintFuelTarget::Push),
+            final_stint_fuel: Some(super::super::orders::StintFuelTarget::Push.into()),
             ..DriverStrategyOrders::default()
         };
         let mut pit_in = base_tick(28);
@@ -9674,7 +9823,7 @@ mod tests {
         // 4. Push-blocked SkipFinalSplash (final_stint_fuel = Push) must NOT emit ManageFuel.
         let mut ctrl_push = StrategyController::new(ProactiveThresholds::default());
         let push_orders = DriverStrategyOrders {
-            final_stint_fuel: Some(super::super::orders::StintFuelTarget::Push),
+            final_stint_fuel: Some(super::super::orders::StintFuelTarget::Push.into()),
             ..DriverStrategyOrders::default()
         };
         let mut pit_in_push = pit_in.clone();
@@ -9984,7 +10133,8 @@ mod tests {
         let mut exit_cap = non_final_exit(12.0, 1, 5.0);
         exit_cap.orders.default_fuel = super::super::orders::StintFuelTarget::Auto {
             max_save_pct: Some(3.0),
-        };
+        }
+        .into();
         let ev_cap = ctrl_cap.tick(&exit_cap);
         assert_eq!(brief_action(&ev_cap), push, "{ev_cap:?}");
 
@@ -10140,6 +10290,133 @@ mod tests {
             brief_action(&ev_later),
             None,
             "stale empty pit-exit brief must not fire a lap later when a rival closes: {ev_later:?}"
+        );
+    }
+
+    #[test]
+    fn controller_renders_and_localizes_phase_transition_and_multiphase_initiate_cues() {
+        use super::super::fuel_tracker::{FuelSaveCue, PhaseCueHint};
+        use super::super::SaveGoal;
+
+        let push_text = fuel_save_fallback_text(
+            &FuelSaveSpeechKind::PhaseTransition {
+                lap: 20,
+                next_cue: None,
+            },
+            "en",
+        );
+        assert!(
+            push_text.contains("20") && push_text.to_lowercase().contains("push"),
+            "push transition fallback text: {push_text}"
+        );
+
+        let save_cue = FuelSaveCue {
+            goal: SaveGoal::DriverOrder,
+            stint: 1,
+            save_pct: 6.0,
+            target_burn: 2.45,
+            uses_energy: false,
+            zones: Vec::new(),
+            motor_map_step_up: false,
+            short_shift_rpm: None,
+            gain_s: None,
+            phase_hint: None,
+        };
+        let save_text = fuel_save_fallback_text(
+            &FuelSaveSpeechKind::PhaseTransition {
+                lap: 8,
+                next_cue: Some(save_cue.clone()),
+            },
+            "en",
+        );
+        assert!(
+            save_text.contains("8") && save_text.contains("6"),
+            "save transition fallback text: {save_text}"
+        );
+
+        let until_cue = FuelSaveCue {
+            phase_hint: Some(PhaseCueHint::UntilLap(20)),
+            ..save_cue.clone()
+        };
+        let init_until = fuel_save_fallback_text(&FuelSaveSpeechKind::Initiate(until_cue), "en");
+        assert!(
+            init_until.contains("20") && init_until.to_lowercase().contains("push"),
+            "UntilLap initiate text: {init_until}"
+        );
+
+        let push_now_cue = FuelSaveCue {
+            phase_hint: Some(PhaseCueHint::PushForNow),
+            ..save_cue
+        };
+        let init_push_now =
+            fuel_save_fallback_text(&FuelSaveSpeechKind::Initiate(push_now_cue.clone()), "en");
+        assert!(
+            init_push_now.to_lowercase().contains("push") && init_push_now.contains("6"),
+            "PushForNow initiate text: {init_push_now}"
+        );
+
+        // LLM moment_text must honor PushForNow (no "Lift at" zones!) and UntilLap(20), and
+        // Propose fallback must also honor PushForNow.
+        let mut zoned_push_now = push_now_cue;
+        zoned_push_now.zones = vec![ZoneCue {
+            turn_index: 1,
+            name: "Turn 1".into(),
+            lift_m: 80.0,
+            save_pct: 6.0,
+        }];
+        let moment_push_now =
+            fuel_save_moment_text(&FuelSaveSpeechKind::Initiate(zoned_push_now.clone()));
+        assert!(
+            moment_push_now.to_lowercase().contains("push")
+                && !moment_push_now.contains("Lift at"),
+            "PushForNow Initiate moment_text must not tell pilot to lift now: {moment_push_now}"
+        );
+        let propose_push_now_fb =
+            fuel_save_fallback_text(&FuelSaveSpeechKind::Propose(zoned_push_now.clone()), "en");
+        assert!(
+            propose_push_now_fb.to_lowercase().contains("push"),
+            "PushForNow Propose fallback must mention pushing for now: {propose_push_now_fb}"
+        );
+        let propose_push_now_moment =
+            fuel_save_moment_text(&FuelSaveSpeechKind::Propose(zoned_push_now));
+        assert!(
+            propose_push_now_moment.to_lowercase().contains("push flat out for now"),
+            "PushForNow Propose moment_text must mention pushing for now: {propose_push_now_moment}"
+        );
+        let until_cue2 = FuelSaveCue {
+            phase_hint: Some(PhaseCueHint::UntilLap(20)),
+            ..FuelSaveCue {
+                goal: SaveGoal::DriverOrder,
+                stint: 1,
+                save_pct: 6.0,
+                target_burn: 2.45,
+                uses_energy: false,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: None,
+                phase_hint: None,
+            }
+        };
+        let moment_init_until =
+            fuel_save_moment_text(&FuelSaveSpeechKind::Initiate(until_cue2.clone()));
+        assert!(
+            moment_init_until.contains("lap 20"),
+            "UntilLap Initiate moment_text must mention lap 20: {moment_init_until}"
+        );
+        let moment_prop_until =
+            fuel_save_moment_text(&FuelSaveSpeechKind::Propose(until_cue2.clone()));
+        assert!(
+            moment_prop_until.contains("lap 20"),
+            "UntilLap Propose moment_text must mention lap 20: {moment_prop_until}"
+        );
+        let moment_trans_until = fuel_save_moment_text(&FuelSaveSpeechKind::PhaseTransition {
+            lap: 8,
+            next_cue: Some(until_cue2),
+        });
+        assert!(
+            moment_trans_until.contains("lap 20"),
+            "UntilLap PhaseTransition moment_text must mention lap 20: {moment_trans_until}"
         );
     }
 }

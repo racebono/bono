@@ -439,7 +439,9 @@ impl Race {
                     pool.push_stop(ours);
                 }
                 Some(_) if stop.is_player => {}
-                _ => pool.push_stop(stop.clone()),
+                _ => {
+                    pool.push_stop(stop.clone());
+                }
             }
         }
         pool
@@ -1585,6 +1587,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 inventory: &unlimited,
                 our_orders: None,
                 stint_orders_active: false,
+                our_fuel_laps: None,
             };
             // A class car within one lane loss stopped at its previous lap's end
             let cover = race.stops.iter().any(|(&other, stops)| {
@@ -3591,11 +3594,11 @@ fn benchmark_pr1_controller_recordings() {
             ..DriverStrategyOrders::default()
         });
         let snap_push = run_orders(DriverStrategyOrders {
-            stint_fuel: BTreeMap::from([(1, StintFuelTarget::Push)]),
+            stint_fuel: BTreeMap::from([(1, StintFuelTarget::Push.into())]),
             ..DriverStrategyOrders::default()
         });
         let snap_save = run_orders(DriverStrategyOrders {
-            stint_fuel: BTreeMap::from([(1, StintFuelTarget::SavePct(6.0))]),
+            stint_fuel: BTreeMap::from([(1, StintFuelTarget::SavePct(6.0).into())]),
             ..DriverStrategyOrders::default()
         });
         let tight_stop = snap_tight.plans[0].follows.as_ref().map(|f| f.lap_median);
@@ -4048,7 +4051,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                 .or_else(|| latest_profile.clone());
 
             let push_orders = DriverStrategyOrders {
-                default_fuel: StintFuelTarget::Push,
+                default_fuel: StintFuelTarget::Push.into(),
                 ..DriverStrategyOrders::default()
             };
             let Ok(sess_pr1_base) =
@@ -4127,9 +4130,10 @@ fn benchmark_pr2_fuel_saving_recordings() {
                 .saturating_sub(snap_pr1.moves_evaluated);
             row.max_extra_moves = row.max_extra_moves.max(extra_moves);
             assert!(
-                extra_moves <= 4,
-                "{} L{lap}: added {extra_moves} saving moves (> 4 budget)",
-                entry.name
+                extra_moves <= super::search::MAX_SAVING_MOVES,
+                "{} L{lap}: added {extra_moves} saving moves (> {} budget)",
+                entry.name,
+                super::search::MAX_SAVING_MOVES
             );
             row.laps += 1;
 
@@ -4274,7 +4278,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                         auto_save_adopted = false;
                     }
                     ControllerEvent::BackoffStintToPush { stint } => {
-                        orders.stint_fuel.insert(stint, StintFuelTarget::Push);
+                        orders.stint_fuel.insert(stint, StintFuelTarget::Push.into());
                         auto_save_adopted = false;
                         row.backoff_lap = Some(current_lap);
                         if row
@@ -4354,6 +4358,12 @@ fn benchmark_pr2_fuel_saving_recordings() {
                                 } => row.events.push(format!(
                                     "L{current_lap}: WEAK_ORDER({active_save_pct:.1}%)"
                                 )),
+                                FuelSaveSpeechKind::PhaseTransition { lap, next_cue } => {
+                                    row.events.push(format!(
+                                        "L{current_lap}: PHASE_TRANSITION(L{lap}, save={:?})",
+                                        next_cue.as_ref().map(|c| c.save_pct)
+                                    ));
+                                }
                             }
                         }
                         _ => {}
@@ -4556,6 +4566,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
         let init_ev = tracker.tick(&FuelTrackerTick {
             epoch: 1,
             lap: 4,
+            stint_start_lap: 1,
             pit_stops: 0,
             in_pit_lane: false,
             finished_or_retired: false,
@@ -4607,6 +4618,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
             let ev = tracker.tick(&FuelTrackerTick {
                 epoch: 1,
                 lap,
+                stint_start_lap: 1,
                 pit_stops: 0,
                 in_pit_lane: false,
                 finished_or_retired: false,
@@ -4649,6 +4661,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
             let _ = silent_tracker.tick(&FuelTrackerTick {
                 epoch: 1,
                 lap: 4,
+                stint_start_lap: 1,
                 pit_stops: 0,
                 in_pit_lane: false,
                 finished_or_retired: false,
@@ -4674,6 +4687,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                 let ev = silent_tracker.tick(&FuelTrackerTick {
                     epoch: 1,
                     lap,
+                    stint_start_lap: 1,
                     pit_stops: 0,
                     in_pit_lane: false,
                     finished_or_retired: false,
@@ -5280,6 +5294,7 @@ fn multistop_and_rain_paired_stops_mean_never_false_banks() {
         tracker.tick(&FuelTrackerTick {
             epoch: 1,
             lap,
+            stint_start_lap: 1,
             pit_stops: 0,
             in_pit_lane: false,
             finished_or_retired: false,

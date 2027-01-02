@@ -340,8 +340,8 @@ pub fn score_custom_plan_tool_def() -> ToolDef {
         name: "score_custom_plan".into(),
         description: "Scores one read-only stop plan against the strategy engine's simulated races \
              (returning STRATEGY_NOW metrics: expected class pos/laps, flag time p10-p90, dry %, \
-             lead +/- error). Never mutates active driver strategy orders. Optional save_pct or \
-             target_burn scores current-stint fuel saving what-ifs."
+             lead +/- error). Never mutates active driver strategy orders. Optional save_pct, \
+             target_burn, or multi-phase `phases` scores current-stint fuel saving what-ifs."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -364,13 +364,14 @@ pub fn score_custom_plan_tool_def() -> ToolDef {
                     "type": "number",
                     "minimum": 0,
                     "exclusiveMaximum": 100,
-                    "description": "Optional percentage fuel/VE reduction below push burn for this what-if (mutually exclusive with target_burn)"
+                    "description": "Optional percentage fuel/VE reduction below push burn for this what-if (mutually exclusive with target_burn and phases)"
                 },
                 "target_burn": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "Optional per-lap burn target (% VE/lap or L/lap) for this what-if (mutually exclusive with save_pct)"
+                    "description": "Optional per-lap burn target (% VE/lap or L/lap) for this what-if (mutually exclusive with save_pct and phases)"
                 },
+                "phases": crate::engineer::tool::fuel_phases_schema(true),
                 "service": {
                     "type": "object",
                     "properties": {
@@ -685,5 +686,29 @@ mod tests {
             "schedule tool description must forbid real-time proximity and braking-point cues: \
              {description}"
         );
+    }
+
+    #[test]
+    fn score_custom_plan_and_adjust_strategy_schemas_expose_explicit_phases() {
+        let scp = score_custom_plan_tool_def().input_schema;
+        let scp_phase_enum = &scp["properties"]["phases"]["items"]["properties"]["mode"]["enum"];
+        assert_eq!(
+            scp_phase_enum,
+            &serde_json::json!(["push", "save_pct", "target_burn"])
+        );
+
+        let tools = build_tools(true, true);
+        for defs in [&tools.easy, &tools.hard] {
+            let adj = defs
+                .iter()
+                .find(|d| d.name == "adjust_strategy")
+                .expect("adjust_strategy present");
+            let phase_enum = &adj.input_schema["properties"]["stint_fuel"]["items"]["properties"]
+                ["phases"]["items"]["properties"]["mode"]["enum"];
+            assert_eq!(
+                phase_enum,
+                &serde_json::json!(["push", "save_pct", "target_burn"])
+            );
+        }
     }
 }

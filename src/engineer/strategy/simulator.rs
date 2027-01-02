@@ -61,7 +61,7 @@ const DEFAULT_POLICY_MIN_GAIN_S: f64 = 0.5;
 /// The most leader laps one simulated race runs: a guard against a race length that isn't a
 /// number or never ends, past a 24-hour race's laps. A race that reaches it isn't finished
 /// (see [`RaceOutcome::reached_flag`])
-const MAX_SIM_LAPS: usize = 600;
+pub(crate) const MAX_SIM_LAPS: usize = 600;
 /// Hard ceiling on chronological wave passes per simulated race so sync and deferred-pit passes
 /// cannot cut a long endurance race short while still guaranteeing termination on degenerate inputs
 const MAX_SIM_PASSES: usize = MAX_SIM_LAPS * 4;
@@ -157,7 +157,7 @@ pub struct CarSimState {
     /// in the pit lane at root), the race time (s) when its deferred out-lap leaves pit exit
     pub pending_outlap_s: Option<f64>,
     pub laps: u32,
-    /// Active fuel/VE saving schedule & per-lap cost (`is_us` only; rivals always `None`).
+    /// Active fuel/VE saving schedule & per-lap cost (`is_us` full schedules; rivals final-stint stretch).
     pub active_save: Option<ActiveSave>,
 }
 
@@ -675,6 +675,9 @@ pub struct LapContext<'a> {
     pub our_orders: Option<&'a DriverStrategyOrders>,
     /// Whether stint-scoped pilot orders (`stop_lap`, `compound_preference`) still apply on this lap
     pub stint_orders_active: bool,
+    /// Optional multi-phase fuel range (laps) for our car when a multi-phase fuel schedule is active
+    /// on the current stint, so `DefaultPolicy` does not prematurely pit during an opening push phase.
+    pub our_fuel_laps: Option<usize>,
 }
 
 impl LapContext<'_> {
@@ -831,6 +834,11 @@ fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> StopTerms 
         return StopTerms::Forced;
     }
     if !ctx.pit_window_open {
+        return StopTerms::Out;
+    }
+    // Issue #394: never roll an optional stop (including cover) into the final lap; forced stops
+    // (fuel exhaustion, owed compound, root pit request) already returned `Forced` above.
+    if options.laps <= 1 {
         return StopTerms::Out;
     }
     // A tank running down is no reason to stop when it reaches the flag
@@ -1093,12 +1101,16 @@ impl<'a> StopOptions<'a> {
         let wear_laps = set.iter().map(|c| c.floor).min().unwrap_or(usize::MAX);
         let wheel_off = set.iter().any(|c| c.off);
         let fuel_margin = ctx.fuel_margin(car);
+        let fuel_laps = if car.is_us {
+            ctx.our_fuel_laps
+                .unwrap_or_else(|| laps_of_with_margin(car.fuel, car.burn_per_lap, fuel_margin))
+        } else {
+            laps_of_with_margin(car.fuel, car.burn_per_lap, fuel_margin)
+        };
         let max_stay = if wheel_off || car.parts_detached {
             0
         } else {
-            laps_of_with_margin(car.fuel, car.burn_per_lap, fuel_margin)
-                .min(wear_laps)
-                .min(laps)
+            fuel_laps.min(wear_laps).min(laps)
         };
         // A compound owed rules out the car's own, when the look-ahead has another
         let owes = car.owes() && look.compounds.iter().any(|k| pays(car, k));
@@ -2088,6 +2100,9 @@ struct Scratch {
     /// Our 1-based race stint index within the simulated race (starts at `env.root_stint` and
     /// increments on every stop we complete)
     our_stint: u32,
+    /// 1-based race lap on which our current stint started (starts at `env.root_stint_start_lap`
+    /// and updates to `car.laps + 1` when we complete a pit stop)
+    our_stint_start_lap: u32,
     /// Latched `(stint, is_final)` decision for our current stint so `final_stint_fuel` is
     /// evaluated once at stint entry (root or pit exit) and never activates midway through a
     /// non-final stint.
@@ -2113,8 +2128,10 @@ struct Env<'a> {
     orders: DriverStrategyOrders,
     /// Our 1-based race stint number at the root
     root_stint: u32,
-    /// Optional read-only fuel target override for `score_custom_plan` on the root stint
-    custom_fuel: Option<StintFuelTarget>,
+    /// 1-based race lap on which our root stint started
+    root_stint_start_lap: u32,
+    /// Optional read-only fuel schedule override for `score_custom_plan` on the root stint
+    custom_fuel: Option<orders::StintFuelSchedule>,
     /// Car/track LiCo physics profile for computing saving lap-time cost `Δt(save_pct, η)`.
     fuel_profile: Option<FuelSaveProfile>,
 }
@@ -2661,6 +2678,7 @@ impl<'a> Simulator<'a> {
                 other_classes: &[],
                 orders: DriverStrategyOrders::default(),
                 root_stint: 1,
+                root_stint_start_lap: 1,
                 custom_fuel: None,
                 fuel_profile: None,
             },
@@ -2687,9 +2705,15 @@ impl<'a> Simulator<'a> {
         self
     }
 
-    /// Applies a read-only fuel target override for the current stint (`score_custom_plan`).
-    pub fn with_custom_fuel(mut self, target: Option<StintFuelTarget>) -> Self {
-        self.env.custom_fuel = target;
+    /// Sets the 1-based race lap on which our root stint started (`1` for stint 1).
+    pub fn with_stint_start_lap(mut self, start_lap: u32) -> Self {
+        self.env.root_stint_start_lap = start_lap.max(1);
+        self
+    }
+
+    /// Applies a read-only fuel schedule override for the current stint (`score_custom_plan`).
+    pub fn with_custom_fuel(mut self, schedule: Option<orders::StintFuelSchedule>) -> Self {
+        self.env.custom_fuel = schedule;
         self
     }
 
@@ -2734,6 +2758,7 @@ impl<'a> Simulator<'a> {
         self.scratch.prev_lap.clear();
         self.scratch.root_pitted.clear();
         self.scratch.our_stint = self.env.root_stint;
+        self.scratch.our_stint_start_lap = self.env.root_stint_start_lap;
         self.scratch.our_stint_is_final = None;
         self.cache.start(&self.env, seed);
         // A lap more than the clock gives the leader: a timed race can run one longer
@@ -2871,10 +2896,14 @@ impl<'a> Simulator<'a> {
             self.scratch.prev_lap.clear();
             self.scratch.root_pitted.clear();
             self.scratch.our_stint = self.env.root_stint;
+            self.scratch.our_stint_start_lap = self.env.root_stint_start_lap;
             self.scratch.our_stint_is_final = None;
         }
         if self.scratch.our_stint == 0 {
             self.scratch.our_stint = self.env.root_stint;
+        }
+        if self.scratch.our_stint_start_lap == 0 {
+            self.scratch.our_stint_start_lap = self.env.root_stint_start_lap;
         }
         self.cache.start(&self.env, seed);
         let grid = self.cache.grid();
@@ -2925,6 +2954,49 @@ impl<'a> Simulator<'a> {
     }
 }
 
+/// Maximum final-stint fuel/VE stretch (%) simulated rivals may use to skip a late splash.
+const RIVAL_MAX_STRETCH_SAVE_PCT: f64 = 4.0;
+/// Fallback LiCo lap-time penalty (s per % saved) for stretching rivals when `fuel_profile` is absent.
+const RIVAL_FALLBACK_SAVE_COST_S_PER_PCT: f64 = 0.06;
+
+/// Applies a modest final-stint fuel/VE stretch (`<= RIVAL_MAX_STRETCH_SAVE_PCT`) to a simulated
+/// rival when that avoids a late splash-and-dash, resetting to unstretched `base_burn` otherwise.
+fn apply_rival_stretch(
+    car: &mut CarSimState,
+    base_burn: f64,
+    laps_left: usize,
+    is_root_lap: bool,
+    fuel_profile: Option<&FuelSaveProfile>,
+    eta: f64,
+) {
+    car.burn_per_lap = base_burn;
+    car.active_save = None;
+    if car.is_us
+        || laps_left == 0
+        || car.heavy_damage
+        || car.parts_detached
+        || car.owes()
+        || (is_root_lap && car.pit_requested)
+    {
+        return;
+    }
+    if let Some(pct) = required_save_pct_for_laps(car.fuel, base_burn, laps_left, FUEL_MARGIN_LAPS)
+        && pct > 1e-3
+        && pct <= RIVAL_MAX_STRETCH_SAVE_PCT
+    {
+        car.burn_per_lap = base_burn * (1.0 - pct / 100.0);
+        let lap_cost_s = match fuel_profile {
+            Some(p) if p.s_max > 1e-4 => profile_lap_cost(Some(p), pct, eta),
+            _ => pct * RIVAL_FALLBACK_SAVE_COST_S_PER_PCT,
+        };
+        car.active_save = Some(ActiveSave {
+            plan: StintFuelPlan::new(),
+            save_pct: pct,
+            lap_cost_s,
+        });
+    }
+}
+
 /// Runs one chronological wave for a single class — either our class (with `our_id: Some` and
 /// `other_tracks` populated from [`RaceCache::other_tracks`]) or another active class rolled out
 /// inside [`RaceCache::start`] (`our_id: None`, `other_tracks: &[]`).
@@ -2967,6 +3039,7 @@ fn step_class_lap(
         prev_lap,
         root_pitted,
         our_stint,
+        our_stint_start_lap,
         our_stint_is_final,
     } = scratch;
     let (race_id, draw) = (seed.race_id, seed.draw_idx);
@@ -3061,10 +3134,13 @@ fn step_class_lap(
                                      compound: &Compound,
                                      wetness: f64,
                                      stint: u32,
+                                     race_lap: u32,
+                                     stint_lap: u32,
                                      remaining_laps: usize,
                                      load_hint: f64,
                                      plan_opt: Option<StintFuelPlan>,
-                                     to_flag_clears_save: bool| {
+                                     to_flag_clears_save: bool|
+     -> bool {
         let base = non_neg(cal.use_per_lap(draw, car.vehicle_id, compound, wetness));
         let push_margin = LapContext::clamp_fuel_margin(env.orders.fuel_margin_laps, car.tank, base);
         let is_final = match *our_stint_is_final {
@@ -3072,19 +3148,20 @@ fn step_class_lap(
             _ => {
                 let computed = if stint == env.root_stint {
                     remaining_laps <= laps_of_with_margin(load_hint * 1.15, base, push_margin)
-                } else if let Some(
-                    final_target @ (StintFuelTarget::SavePct(_) | StintFuelTarget::TargetBurn(_)),
-                ) = env.orders.final_stint_fuel
+                } else if let Some(final_sched) = &env.orders.final_stint_fuel
+                    && final_sched.has_explicit_saving_from(1, 1)
                 {
-                    let eff_burn = orders::effective_burn(final_target, base)
+                    let (total_burn, final_lap_burn) =
+                        final_sched.integrate_burn(1, remaining_laps.max(1) as u32, base);
+                    let avg_burn = (total_burn / remaining_laps.max(1) as f64)
                         .min(base)
                         .max(base * 0.5);
                     let final_margin = LapContext::clamp_fuel_margin(
                         env.orders.fuel_margin_laps,
                         car.tank,
-                        eff_burn,
+                        final_lap_burn.min(base).max(base * 0.5),
                     );
-                    remaining_laps <= laps_of_with_margin(car.tank, eff_burn, final_margin)
+                    remaining_laps <= laps_of_with_margin(car.tank, avg_burn, final_margin)
                 } else {
                     remaining_laps <= laps_of_with_margin(car.tank, base, push_margin)
                 };
@@ -3092,13 +3169,15 @@ fn step_class_lap(
                 computed
             }
         };
-        let target = if stint == env.root_stint {
+        let schedule = if stint == env.root_stint {
             env.custom_fuel
-                .unwrap_or_else(|| env.orders.resolve_stint_target(stint, is_final))
+                .as_ref()
+                .unwrap_or_else(|| env.orders.resolve_stint_schedule(stint, is_final))
         } else {
-            env.orders.resolve_stint_target(stint, is_final)
+            env.orders.resolve_stint_schedule(stint, is_final)
         };
-        let (save_pct, active_plan, burn) = if to_flag_clears_save
+        let (_, target) = schedule.resolve_at(race_lap, stint_lap);
+        let (mut save_pct, active_plan, mut burn) = if to_flag_clears_save
             && matches!(target, StintFuelTarget::Auto { .. } | StintFuelTarget::Push)
             && fuel_for_laps_with_margin(remaining_laps, base, push_margin) <= car.tank
         {
@@ -3107,10 +3186,12 @@ fn step_class_lap(
             match target {
                 StintFuelTarget::Push => {
                     // Plain `StayOut` has `plan_opt == None` (`0%` save). An explicit root-stint
-                    // advisory `StayOutSave` carries a non-zero `plan.save_pct_for(root_stint)`
+                    // advisory `StayOutSave` carries a non-zero `plan.save_pct_at(...)`
                     // specifically to evaluate whether lifting `Push` avoids an extra pit stop.
                     let pct = if stint == env.root_stint && env.custom_fuel.is_none() {
-                        plan_opt.as_ref().map_or(0.0, |p| p.save_pct_for(stint))
+                        plan_opt
+                            .as_ref()
+                            .map_or(0.0, |p| p.save_pct_at(stint, race_lap, stint_lap))
                     } else {
                         0.0
                     };
@@ -3131,12 +3212,41 @@ fn step_class_lap(
                     (pct, plan_opt, burn)
                 }
                 StintFuelTarget::Auto { .. } => {
-                    let pct = plan_opt.as_ref().map_or(0.0, |p| p.save_pct_for(stint));
+                    let pct = plan_opt
+                        .as_ref()
+                        .map_or(0.0, |p| p.save_pct_at(stint, race_lap, stint_lap));
                     let burn = base * (1.0 - pct / 100.0);
                     (pct, plan_opt, burn)
                 }
             }
         };
+        // Dynamic push-when-banked recourse: Auto stop-cutting plans drop to 0% push once
+        // current fuel + planned later full-tank push stints cover `remaining_laps` at the
+        // banked margin, preserving `active_plan` on `car.active_save` in case a timed race
+        // later stretches. Never applies to explicit driver schedules, custom_fuel, or BridgeToEvent.
+        let allow_banked_clear = matches!(target, StintFuelTarget::Auto { .. })
+            || (matches!(target, StintFuelTarget::Push)
+                && stint == env.root_stint
+                && env.custom_fuel.is_none());
+        if allow_banked_clear
+            && save_pct > 1e-3
+            && let Some(plan) = &active_plan
+            && plan.stop_saving_when_banked
+        {
+            let banked_margin = LapContext::clamp_fuel_margin(
+                Some(push_margin + super::fuel_tracker::TARGET_BANKED_EXTRA_LAPS),
+                car.tank,
+                base,
+            );
+            let push_laps_here = laps_of_with_margin(load_hint, base, banked_margin);
+            let later_stints_count = plan.by_stint.keys().filter(|&&s| s > stint).count();
+            let later_stints_at_push =
+                later_stints_count * laps_of_with_margin(car.tank, base, banked_margin);
+            if push_laps_here.saturating_add(later_stints_at_push) >= remaining_laps {
+                save_pct = 0.0;
+                burn = base;
+            }
+        }
         car.burn_per_lap = burn;
         let lap_cost_s = profile_lap_cost(env.fuel_profile.as_ref(), save_pct, seed.eta);
         car.active_save = match active_plan {
@@ -3152,7 +3262,93 @@ fn step_class_lap(
             }),
             _ => None,
         };
+        is_final
     };
+    let our_scheduled_burn_at = |base: f64,
+                                 stint: u32,
+                                 is_final: bool,
+                                 race_lap: u32,
+                                 stint_lap: u32,
+                                 plan_opt: Option<&StintFuelPlan>|
+     -> f64 {
+        let schedule = if stint == env.root_stint {
+            env.custom_fuel
+                .as_ref()
+                .unwrap_or_else(|| env.orders.resolve_stint_schedule(stint, is_final))
+        } else {
+            env.orders.resolve_stint_schedule(stint, is_final)
+        };
+        let (_, target) = schedule.resolve_at(race_lap, stint_lap);
+        match target {
+            StintFuelTarget::Push => {
+                let pct = if stint == env.root_stint && env.custom_fuel.is_none() {
+                    plan_opt.map_or(0.0, |p| p.save_pct_at(stint, race_lap, stint_lap))
+                } else {
+                    0.0
+                };
+                base * (1.0 - pct / 100.0)
+            }
+            StintFuelTarget::SavePct(_) | StintFuelTarget::TargetBurn(_) => {
+                orders::effective_burn(target, base)
+            }
+            StintFuelTarget::Auto { .. } => {
+                let pct = plan_opt.map_or(0.0, |p| p.save_pct_at(stint, race_lap, stint_lap));
+                base * (1.0 - pct / 100.0)
+            }
+        }
+    };
+    let our_multi_phase_fuel_laps = |car: &CarSimState,
+                                     compound: &Compound,
+                                     wetness: f64,
+                                     stint: u32,
+                                     is_final: bool,
+                                     start_race_lap: u32,
+                                     start_stint_lap: u32,
+                                     remaining_laps: usize|
+     -> Option<usize> {
+        let schedule = if stint == env.root_stint {
+            env.custom_fuel
+                .as_ref()
+                .unwrap_or_else(|| env.orders.resolve_stint_schedule(stint, is_final))
+        } else {
+            env.orders.resolve_stint_schedule(stint, is_final)
+        };
+        let plan_opt = car.active_save.as_ref().map(|s| &s.plan);
+        if !(schedule.is_multi_phase()
+            || plan_opt.is_some_and(|p| p.is_multi_phase_in(stint)))
+        {
+            return None;
+        }
+        let base = non_neg(cal.use_per_lap(draw, car.vehicle_id, compound, wetness));
+        if !(base.is_finite() && base > 0.0) {
+            return None;
+        }
+        let fuel = non_neg(car.fuel);
+        let mut used = 0.0;
+        let mut laps_fit = 0usize;
+        for d in 0..remaining_laps.min(MAX_SIM_LAPS) {
+            let burn = non_neg(our_scheduled_burn_at(
+                base,
+                stint,
+                is_final,
+                start_race_lap.saturating_add(d as u32),
+                start_stint_lap.saturating_add(d as u32),
+                plan_opt,
+            ));
+            if burn <= 0.0 {
+                return Some(remaining_laps);
+            }
+            let margin = LapContext::clamp_fuel_margin(env.orders.fuel_margin_laps, car.tank, burn);
+            if used + burn + margin * burn <= fuel + 1e-9 {
+                used += burn;
+                laps_fit += 1;
+            } else {
+                break;
+            }
+        }
+        Some(laps_fit)
+    };
+    let mut our_fuel_laps_now: Option<usize> = None;
     if let (Some(i), Some(wetness)) = (us, our_wetness) {
         let car = &mut state.cars[i];
         let compound = car.compound().clone();
@@ -3166,15 +3362,53 @@ fn step_class_lap(
             car.active_save.as_ref().map(|s| s.plan.clone())
         };
         let fuel = car.fuel;
-        apply_our_stint_state(
+        let race_lap = car.laps.saturating_add(1);
+        let stint_lap = race_lap
+            .saturating_sub((*our_stint_start_lap).max(1))
+            .saturating_add(1);
+        let cur_is_final = apply_our_stint_state(
             car,
             &compound,
             wetness,
             *our_stint,
+            race_lap,
+            stint_lap,
             left[i],
             fuel,
             carried_plan,
             false,
+        );
+        our_fuel_laps_now = our_multi_phase_fuel_laps(
+            car,
+            &compound,
+            wetness,
+            *our_stint,
+            cur_is_final,
+            race_lap,
+            stint_lap,
+            left[i],
+        );
+    }
+    let rival_base_burn = |i: usize, vid: i64| -> f64 {
+        seed.rivals
+            .iter()
+            .find(|r| r.vehicle_id == vid)
+            .map(|r| r.burn_per_lap)
+            .unwrap_or_else(|| class_root.cars[i].burn_per_lap)
+    };
+    for (i, car) in state.cars.iter_mut().enumerate() {
+        if car.is_us || !decides(i) {
+            continue;
+        }
+        let base_burn = rival_base_burn(i, car.vehicle_id);
+        let is_root_lap = own_lap(i, car) == 0;
+        apply_rival_stretch(
+            car,
+            base_burn,
+            left[i],
+            is_root_lap,
+            env.fuel_profile.as_ref(),
+            seed.eta,
         );
     }
     let ctx_of = |i: usize, car: &CarSimState| LapContext {
@@ -3187,6 +3421,7 @@ fn step_class_lap(
         inventory: &state.inventory,
         our_orders: (our_id.is_some() && car.is_us).then_some(&env.orders),
         stint_orders_active: our_id.is_some() && car.is_us && *our_stint == env.root_stint,
+        our_fuel_laps: if car.is_us { our_fuel_laps_now } else { None },
     };
 
     // Stops at the line: the rivals' first, as a conditional move of ours reads them. A
@@ -3373,7 +3608,11 @@ fn step_class_lap(
                     }
                     _ => left[i],
                 };
-                if car.is_us && let Some(wetness) = our_wetness {
+                let mut next_stint_info: Option<(Compound, f64, u32, u32, bool)> = None;
+                if !car.is_us {
+                    car.burn_per_lap = rival_base_burn(i, car.vehicle_id);
+                    car.active_save = None;
+                } else if let Some(wetness) = our_wetness {
                     let next_compound = service
                         .tyres
                         .iter()
@@ -3387,16 +3626,29 @@ fn step_class_lap(
                     let to_flag_clears =
                         matches!(service.fuel, FuelTarget::ToFlag) && service.post_stop_plan.is_none();
                     let tank = car.tank;
-                    apply_our_stint_state(
+                    let next_stint = *our_stint + 1;
+                    let next_race_lap = car.laps.saturating_add(1);
+                    let next_base =
+                        non_neg(cal.use_per_lap(draw, car.vehicle_id, &next_compound, wetness));
+                    let next_is_final = apply_our_stint_state(
                         car,
                         &next_compound,
                         wetness,
-                        *our_stint + 1,
+                        next_stint,
+                        next_race_lap,
+                        1,
                         remaining,
                         tank,
                         carried_plan,
                         to_flag_clears,
                     );
+                    next_stint_info = Some((
+                        next_compound,
+                        next_base,
+                        next_stint,
+                        next_race_lap,
+                        next_is_final,
+                    ));
                 }
                 let inventory = &mut state.inventory;
                 let (margin, to_flag_margin) = if car.is_us {
@@ -3410,6 +3662,76 @@ fn step_class_lap(
                 } else {
                     (FUEL_MARGIN_LAPS, None)
                 };
+                // When our next stint has a multi-phase fuel schedule, integrate per-lap burn over
+                // the stint for `ToFlag` and `ShortFillLaps` instead of pricing every lap at stint
+                // lap 1's opening phase burn.
+                let wanted_override = if let Some((_, next_base, next_stint, next_race_lap, next_is_final)) =
+                    next_stint_info
+                {
+                    let next_sched = env.orders.resolve_stint_schedule(next_stint, next_is_final);
+                    let next_plan = car.active_save.as_ref().map(|s| &s.plan);
+                    let is_mp = next_sched.is_multi_phase()
+                        || next_plan.is_some_and(|p| p.is_multi_phase_in(next_stint));
+                    if is_mp {
+                        match service.fuel {
+                            FuelTarget::ToFlag => {
+                                if remaining == 0 {
+                                    Some(0.0)
+                                } else {
+                                    let mut total = 0.0;
+                                    let mut last_burn = next_base;
+                                    for d in 0..remaining.min(MAX_SIM_LAPS) {
+                                        last_burn = non_neg(our_scheduled_burn_at(
+                                            next_base,
+                                            next_stint,
+                                            next_is_final,
+                                            next_race_lap.saturating_add(d as u32),
+                                            1u32.saturating_add(d as u32),
+                                            next_plan,
+                                        ));
+                                        total += last_burn;
+                                    }
+                                    let m = to_flag_margin
+                                        .filter(|m| m.is_finite() && *m >= 0.0)
+                                        .unwrap_or(
+                                            TO_FLAG_FILL_MARGIN_LAPS as f64 + FUEL_MARGIN_LAPS,
+                                        );
+                                    Some(total + m * last_burn)
+                                }
+                            }
+                            FuelTarget::ShortFillLaps(laps) => {
+                                let laps_pos = non_neg(laps);
+                                let full = (laps_pos.floor() as usize).min(MAX_SIM_LAPS);
+                                let frac = laps_pos - full as f64;
+                                let mut total = 0.0;
+                                for d in 0..full {
+                                    total += non_neg(our_scheduled_burn_at(
+                                        next_base,
+                                        next_stint,
+                                        next_is_final,
+                                        next_race_lap.saturating_add(d as u32),
+                                        1u32.saturating_add(d as u32),
+                                        next_plan,
+                                    ));
+                                }
+                                let tail_burn = non_neg(our_scheduled_burn_at(
+                                    next_base,
+                                    next_stint,
+                                    next_is_final,
+                                    next_race_lap.saturating_add(full as u32),
+                                    1u32.saturating_add(full as u32),
+                                    next_plan,
+                                ));
+                                Some(total + (frac + non_neg(margin)) * tail_burn)
+                            }
+                            FuelTarget::Full => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 sets_off_s += pit(
                     car,
                     service,
@@ -3419,9 +3741,11 @@ fn step_class_lap(
                     inventory,
                     margin,
                     to_flag_margin,
+                    wanted_override,
                 );
                 if car.is_us {
                     *our_stint += 1;
+                    *our_stint_start_lap = car.laps.saturating_add(1);
                 }
             }
             car.pitted_this_lap = services[i].is_some();
@@ -3463,6 +3787,7 @@ fn step_class_lap(
             inventory: &state.inventory,
             our_orders: Some(&env.orders),
             stint_orders_active: *our_stint == env.root_stint,
+            our_fuel_laps: our_fuel_laps_now,
         };
         ran_out_of_tyres = StopOptions::new(car, ctx).stranded();
         ran_dry |= ran_out_of_tyres;
@@ -3793,13 +4118,14 @@ fn pit(
     inventory: &mut TyreInventory,
     fuel_margin_laps: f64,
     to_flag_margin_override: Option<f64>,
+    wanted_override: Option<f64>,
 ) -> f64 {
     let burn = non_neg(car.burn_per_lap);
-    let wanted = match service.fuel {
+    let wanted = wanted_override.unwrap_or_else(|| match service.fuel {
         FuelTarget::ToFlag => to_flag_fill_with_margin(remaining, burn, to_flag_margin_override),
         FuelTarget::Full => f64::INFINITY,
         FuelTarget::ShortFillLaps(laps) => (non_neg(laps) + non_neg(fuel_margin_laps)) * burn,
-    };
+    });
     let fuel = non_neg(car.fuel);
     let fill = (wanted.min(non_neg(car.tank)) - fuel).max(0.0);
     car.fuel = fuel + fill;
@@ -4060,6 +4386,7 @@ pub(super) mod tests {
             inventory: &UNLIMITED,
             our_orders: None,
             stint_orders_active: false,
+            our_fuel_laps: None,
         }
     }
 
@@ -5370,6 +5697,7 @@ pub(super) mod tests {
             &mut inventory,
             FUEL_MARGIN_LAPS,
             None,
+            None,
         );
         assert_eq!(inventory.new_dry_left, Some(2));
         assert!(inventory.used[0].contains(&used(medium(), 70.0).unwrap()));
@@ -5390,6 +5718,7 @@ pub(super) mod tests {
             &cal,
             &mut inventory,
             FUEL_MARGIN_LAPS,
+            None,
             None,
         );
         assert!(!inventory.used[2].contains(&used(medium(), 70.0).unwrap()));
@@ -5480,6 +5809,7 @@ pub(super) mod tests {
             &mut inventory,
             FUEL_MARGIN_LAPS,
             None,
+            None,
         );
         assert!(!swapped.owes());
         let mut fronts = car.clone();
@@ -5492,6 +5822,7 @@ pub(super) mod tests {
             &cal,
             &mut inventory,
             FUEL_MARGIN_LAPS,
+            None,
             None,
         );
         assert!(fronts.owes());
@@ -6281,6 +6612,7 @@ pub(super) mod tests {
             &mut inv,
             FUEL_MARGIN_LAPS,
             None,
+            None,
         );
         assert!(
             !damaged_rival.heavy_damage,
@@ -6979,6 +7311,7 @@ pub(super) mod tests {
             inventory: &inv,
             our_orders: None,
             stint_orders_active: false,
+            our_fuel_laps: None,
         };
         let opts = StopOptions::new(&car, lap_ctx);
         let new_four = [Some(Fit {
@@ -7038,6 +7371,7 @@ pub(super) mod tests {
                 inventory: &inv,
                 our_orders: Some(&orders),
                 stint_orders_active: true,
+                our_fuel_laps: None,
             },
         );
         assert_eq!(opts.wear_laps, 0);
@@ -7155,9 +7489,9 @@ pub(super) mod tests {
         let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
             .with_fuel_profile(Some(profile));
         let mut plan = StintFuelPlan::new();
-        plan.by_stint.insert(1, 6.0);
-        plan.by_stint.insert(2, 6.0);
-        plan.by_stint.insert(3, 0.0);
+        plan.by_stint.insert(1, 6.0.into());
+        plan.by_stint.insert(2, 6.0.into());
+        plan.by_stint.insert(3, 0.0.into());
         let save_move = Move::StayOutSave {
             goal: SaveGoal::CutStopAcrossRace,
             plan,
@@ -7204,8 +7538,8 @@ pub(super) mod tests {
         }
         let cal = calibration_from(&pool, 0.0, &[medium()]);
         let mut plan = StintFuelPlan::new();
-        plan.by_stint.insert(1, 5.0);
-        plan.by_stint.insert(2, 5.0);
+        plan.by_stint.insert(1, 5.0.into());
+        plan.by_stint.insert(2, 5.0.into());
         // 10 laps left after boxing: full tank (100 L) easily covers 10 laps at push burn (5 L/lap).
         let car = CarSimState {
             laps: 10,
@@ -7299,8 +7633,8 @@ pub(super) mod tests {
             our_fitted_used_pct: [None; 4],
         };
         let orders = DriverStrategyOrders {
-            default_fuel: StintFuelTarget::Push,
-            final_stint_fuel: Some(StintFuelTarget::SavePct(5.0)),
+            default_fuel: StintFuelTarget::Push.into(),
+            final_stint_fuel: Some(StintFuelTarget::SavePct(5.0).into()),
             ..DriverStrategyOrders::default()
         };
         let dry_model = never_rains();
@@ -7352,7 +7686,9 @@ pub(super) mod tests {
             our_fitted_used_pct: [None; 4],
         };
         let mut orders = DriverStrategyOrders::default();
-        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(5.0));
+        orders
+            .stint_fuel
+            .insert(1, StintFuelTarget::SavePct(5.0).into());
         let dry_model = never_rains();
         let forecast = dry_forecast();
         let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
@@ -7403,8 +7739,8 @@ pub(super) mod tests {
             our_fitted_used_pct: [None; 4],
         };
         let orders = DriverStrategyOrders {
-            default_fuel: StintFuelTarget::Push,
-            final_stint_fuel: Some(StintFuelTarget::SavePct(5.0)),
+            default_fuel: StintFuelTarget::Push.into(),
+            final_stint_fuel: Some(StintFuelTarget::SavePct(5.0).into()),
             ..DriverStrategyOrders::default()
         };
         let dry_model = never_rains();
@@ -7425,6 +7761,575 @@ pub(super) mod tests {
             (us_mid.burn_per_lap - 5.0).abs() < 0.15,
             "non-final stint 2 must NOT activate final_stint_fuel midway when remaining_laps <= tank_laps (burn={:.3})",
             us_mid.burn_per_lap
+        );
+    }
+
+    #[test]
+    fn rival_stretches_up_to_4_pct_to_skip_late_splash_and_pays_lap_cost() {
+        let cal = calibration(1.0);
+        // Rival needs 20 laps at 2.50 L/lap = 50.0 L (+ 0.05 margin = 50.125 L),
+        // starts with 48.9 L -> needs ~2.45% save (<= 4.0%) to reach flag without splashing.
+        let stretch_rival = CarSimState {
+            vehicle_id: 2,
+            is_us: false,
+            laps: 1,
+            fuel: 48.9,
+            tank: 75.0,
+            burn_per_lap: 2.50,
+            ..rival(medium())
+        };
+        // Rival needing 6.0% save (> 4.0% cap) must still pit rather than stretch.
+        let short_rival = CarSimState {
+            vehicle_id: 3,
+            is_us: false,
+            laps: 1,
+            fuel: 47.0,
+            tank: 75.0,
+            burn_per_lap: 2.50,
+            ..rival(medium())
+        };
+        let root = race(
+            RaceLength::Laps { total: 21 },
+            dry(),
+            vec![
+                CarSimState {
+                    laps: 1,
+                    fuel: 65.0,
+                    tank: 75.0,
+                    burn_per_lap: 2.50,
+                    ..us(medium())
+                },
+                stretch_rival,
+                short_rival,
+            ],
+        );
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+        let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
+            .with_fuel_profile(Some(test_fuel_profile()));
+        let s = seed(7, &cal);
+        let mut state = root.clone();
+        // Step 1 lap: stretch_rival should activate <= 4% save with positive lap_cost_s;
+        // short_rival (> 4% needed) should stay unstretched (`active_save.is_none()`).
+        sim.step_lap(&mut state, &s, &Move::StayOut, &mut KeepDefault);
+        let r2 = state.cars.iter().find(|c| c.vehicle_id == 2).unwrap();
+        let r3 = state.cars.iter().find(|c| c.vehicle_id == 3).unwrap();
+        let save2 = r2
+            .active_save
+            .as_ref()
+            .expect("rival needing ~2.5% stretch must activate active_save");
+        assert!(
+            save2.save_pct > 1.5 && save2.save_pct <= 4.0 && save2.lap_cost_s > 0.0,
+            "unexpected rival stretch: {save2:?}"
+        );
+        assert!(
+            r2.burn_per_lap < 2.50,
+            "stretching rival burn must drop below push burn, got {}",
+            r2.burn_per_lap
+        );
+        assert!(
+            r3.active_save.is_none(),
+            "rival needing > 4% stretch must not activate active_save: {:?}",
+            r3.active_save
+        );
+
+        // Full rollout: stretch_rival finishes 0 stops (no phantom splash), short_rival pits.
+        let outcome = sim.simulate_from_root(&Move::StayOut, &s, &mut KeepDefault);
+        assert!(
+            outcome.rival_first_stops.iter().all(|st| st.vehicle_id != 2),
+            "stretching rival within 4% must skip late splash, got {:?}",
+            outcome.rival_first_stops
+        );
+        assert!(
+            outcome.rival_first_stops.iter().any(|st| st.vehicle_id == 3),
+            "rival needing > 4% must still pit, got {:?}",
+            outcome.rival_first_stops
+        );
+    }
+
+    #[test]
+    fn rival_restores_push_burn_before_refill_on_early_stop() {
+        let cal = calibration(1.0);
+        // Rival starts needing ~2.5% stretch (48.9 L for 20 laps at 2.50 L/lap),
+        // BUT has heavy_damage / pit_requested on root lap so it pits immediately for ToFlag.
+        // Its post-stop refill must size against unstretched push burn (2.50 L/lap), not stretched burn.
+        let pitting_rival = CarSimState {
+            vehicle_id: 2,
+            is_us: false,
+            laps: 1,
+            fuel: 48.9,
+            tank: 75.0,
+            burn_per_lap: 2.50,
+            pit_requested: true,
+            ..rival(medium())
+        };
+        let root = race(
+            RaceLength::Laps { total: 21 },
+            dry(),
+            vec![
+                CarSimState {
+                    laps: 1,
+                    fuel: 65.0,
+                    tank: 75.0,
+                    burn_per_lap: 2.50,
+                    ..us(medium())
+                },
+                pitting_rival,
+            ],
+        );
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+        let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()]);
+        let s = seed(1, &cal);
+        let mut state = root.clone();
+        sim.step_lap(&mut state, &s, &Move::StayOut, &mut KeepDefault);
+        let r2 = state.cars.iter().find(|c| c.vehicle_id == 2).unwrap();
+        assert!(r2.pitted_this_lap);
+        // After pitting for ToFlag with 20 laps left at 2.50 L/lap + 0.05 margin = 50.125 L,
+        // minus 1 lap driven (2.50 L) -> >= 47.5 L left (unstretched burn).
+        assert!(
+            (r2.burn_per_lap - 2.50).abs() < 1e-6 && r2.active_save.is_none(),
+            "pitting rival must restore push burn before refill: burn={}, active_save={:?}",
+            r2.burn_per_lap,
+            r2.active_save
+        );
+        assert!(
+            r2.fuel >= 47.4,
+            "refill should cover 20 laps at push burn 2.50 L/lap (got {} L after outlap)",
+            r2.fuel
+        );
+    }
+
+    #[test]
+    fn rival_does_not_take_optional_cover_stop_with_one_lap_left() {
+        let cal = calibration(1.0);
+        let lookahead = SharedLookahead::compute(
+            &cal,
+            MEAN_DRAW,
+            2,
+            &never_rains(),
+            &dry_forecast(),
+            &Scenario {
+                inflow: 1.0,
+                drying: 1.0,
+                rain: 1.0,
+            },
+            &dry(),
+            1,
+            LAP_S,
+            25,
+            &[medium()],
+            &mut KeyedRng::new(0, 2, 0, RngPurpose::Lookahead),
+        );
+        let inv = TyreInventory::default();
+        let ctx = LapContext {
+            cal: &cal,
+            draw_idx: MEAN_DRAW,
+            lookahead: &lookahead,
+            remaining_laps: 1,
+            lap_idx: 5,
+            pit_window_open: true,
+            inventory: &inv,
+            our_orders: None,
+            stint_orders_active: false,
+            our_fuel_laps: None,
+        };
+        // Rival with plenty of fuel (10 L for 1 lap) and cover = true must NOT pit on final lap.
+        let ok_rival = CarSimState {
+            vehicle_id: 2,
+            is_us: false,
+            fuel: 10.0,
+            burn_per_lap: 2.5,
+            ..rival(medium())
+        };
+        let opts_ok = StopOptions::new(&ok_rival, ctx);
+        assert!(
+            matches!(stop_terms(&opts_ok, true, true), StopTerms::Out),
+            "issue #394: rival with fuel to flag must not roll cover stop with 1 lap left"
+        );
+        // Forced stop (empty tank on final lap) must still return Forced.
+        let dry_rival = CarSimState {
+            fuel: 1.0,
+            ..ok_rival
+        };
+        let opts_dry = StopOptions::new(&dry_rival, ctx);
+        assert!(
+            matches!(stop_terms(&opts_dry, true, true), StopTerms::Forced),
+            "forced fuel stop with 1 lap left must still return StopTerms::Forced"
+        );
+    }
+
+    fn cal_5l_burn() -> FittedCalibration {
+        let mut pool = LapPool::new();
+        for l in 2..=6_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(LAP_S),
+                fuel_start_l: Some(100.0 - 5.0 * (l - 1) as f64),
+                fuel_used_l: Some(5.0),
+                ..pool_lap(US, l, LAP_S, None)
+            });
+        }
+        calibration_from(&pool, 0.0, &[medium()])
+    }
+
+    #[test]
+    fn multi_phase_save_then_push_applies_convex_lico_cost_and_switches_to_push_on_until_lap() {
+        use super::super::orders::{FuelPhase, PhaseBound, StintFuelSchedule, StintFuelTarget};
+
+        let cal = cal_5l_burn();
+        let make_root = || {
+            let car = CarSimState {
+                laps: 5,
+                fuel: 98.0, // 20 laps remaining (L6..L25), 20 * 5.0 = 100 L -> needs ~2.5% steady or 8% for 7 laps
+                tank: 100.0,
+                burn_per_lap: 5.0,
+                ..treaded(us(medium()), None)
+            };
+            race(RaceLength::Laps { total: 25 }, dry(), vec![car])
+        };
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+
+        // Save 8% until L20 (L6..L19 = 14 laps), then Push on L20..L25 (6 laps).
+        // Total average save = 14 * 8 / 20 = 5.6%.
+        let front_load = StintFuelSchedule::phases(vec![
+            FuelPhase {
+                target: StintFuelTarget::SavePct(8.0),
+                bound: Some(PhaseBound::UntilRaceLap(20)),
+            },
+            FuelPhase {
+                target: StintFuelTarget::Push,
+                bound: None,
+            },
+        ])
+        .unwrap();
+        let steady = StintFuelSchedule::Constant(StintFuelTarget::SavePct(5.6));
+
+        let root = make_root();
+        let mut sim_front = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
+            .with_stint_start_lap(1)
+            .with_fuel_profile(Some(test_fuel_profile()))
+            .with_custom_fuel(Some(front_load));
+        let mut sim_steady = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
+            .with_stint_start_lap(1)
+            .with_fuel_profile(Some(test_fuel_profile()))
+            .with_custom_fuel(Some(steady));
+        let s = seed(1, &cal);
+
+        // Step lap by lap on sim_front to verify L19 saves 8% and L20 switches to 0% push.
+        let mut state_f = root.clone();
+        let mut save_on_l19 = None;
+        let mut save_on_l20 = None;
+        for _ in 0..20 {
+            let next_race_lap = state_f.cars[0].laps + 1;
+            sim_front.step_lap(&mut state_f, &s, &Move::StayOut, &mut KeepDefault);
+            let pct = state_f.cars[0]
+                .active_save
+                .as_ref()
+                .map_or(0.0, |a| a.save_pct);
+            if next_race_lap == 19 {
+                save_on_l19 = Some(pct);
+            } else if next_race_lap == 20 {
+                save_on_l20 = Some(pct);
+            }
+        }
+        assert!(
+            (save_on_l19.unwrap() - 8.0).abs() < 1e-6,
+            "L19 must save 8.0%, got {:?}",
+            save_on_l19
+        );
+        assert!(
+            save_on_l20.unwrap() < 1e-6,
+            "L20 must switch to 0% push, got {:?}",
+            save_on_l20
+        );
+
+        let out_front = sim_front.simulate_from_root(&Move::StayOut, &s, &mut KeepDefault);
+        let out_steady = sim_steady.simulate_from_root(&Move::StayOut, &s, &mut KeepDefault);
+        assert!(!out_front.ran_dry && !out_steady.ran_dry);
+        assert!(
+            out_front.total_time_s > out_steady.total_time_s + 0.05,
+            "convex LiCo cost must make clean-air 8%-then-push ({:.3}s) strictly slower than steady 5.6% ({:.3}s)",
+            out_front.total_time_s,
+            out_steady.total_time_s
+        );
+    }
+
+    #[test]
+    fn future_stint_stint_laps_schedule_activates_after_simulated_pit_stop() {
+        use super::super::orders::{FuelPhase, PhaseBound, StintFuelSchedule, StintFuelTarget};
+
+        let cal = cal_5l_burn();
+        let car = CarSimState {
+            laps: 10,
+            fuel: 10.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 22 }, dry(), vec![car]);
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(
+            2,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(8.0),
+                    bound: Some(PhaseBound::StintLaps(5)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+        let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
+            .with_orders(orders, 1)
+            .with_stint_start_lap(1)
+            .with_fuel_profile(Some(test_fuel_profile()));
+        let s = seed(1, &cal);
+        let mut state = root.clone();
+        let box_full = Move::BoxNow(PitServiceChoice::keep(FuelTarget::Full));
+        let mut stint2_saves = Vec::new();
+        for step_idx in 0..8 {
+            let mv = if step_idx == 0 {
+                box_full.clone()
+            } else {
+                Move::StayOut
+            };
+            sim.step_lap(&mut state, &s, &mv, &mut KeepDefault);
+            stint2_saves.push(
+                state.cars[0]
+                    .active_save
+                    .as_ref()
+                    .map_or(0.0, |a| a.save_pct),
+            );
+        }
+        // Stint 2 laps 1..=5 (indices 0..5) must save 8.0%; laps 6..8 (indices 5..8) must push (0.0%).
+        for (i, &pct) in stint2_saves[..5].iter().enumerate() {
+            assert!(
+                (pct - 8.0).abs() < 1e-6,
+                "stint 2 lap {} must save 8.0%, got {pct}",
+                i + 1
+            );
+        }
+        for (i, &pct) in stint2_saves[5..].iter().enumerate() {
+            assert!(
+                pct < 1e-6,
+                "stint 2 lap {} must push (0.0%), got {pct}",
+                i + 6
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_push_when_banked_drops_auto_save_only_when_all_stints_covered_at_banked_margin() {
+        let cal = cal_5l_burn();
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+
+        // Case 1: Final stint SkipFinalSplash (stop_saving_when_banked = true) with enough fuel
+        // at push + banked margin (0.05 + 0.25 = 0.30 laps -> 10.30 * 5 = 51.5 L): drops to 0% push.
+        let car_final = CarSimState {
+            laps: 10,
+            fuel: 55.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root_final = race(RaceLength::Laps { total: 20 }, dry(), vec![car_final]);
+        let mut plan_skip = StintFuelPlan::single_stint(1, 5.0);
+        plan_skip.stop_saving_when_banked = true;
+        let mv_skip = Move::StayOutSave {
+            goal: SaveGoal::SkipFinalSplash,
+            plan: plan_skip.clone(),
+        };
+        let mut sim1 = Simulator::new(&cal, &dry_model, &forecast, &root_final, &[medium()])
+            .with_fuel_profile(Some(test_fuel_profile()));
+        let s = seed(1, &cal);
+        let mut st1 = root_final.clone();
+        sim1.step_lap(&mut st1, &s, &mv_skip, &mut KeepDefault);
+        let active1 = st1.cars[0]
+            .active_save
+            .as_ref()
+            .expect("active_save plan must be preserved when banked");
+        assert!(
+            active1.save_pct < 1e-6,
+            "banked SkipFinalSplash must drop to 0% push, got {}",
+            active1.save_pct
+        );
+
+        // Case 2: 2-stint CutStopAcrossRace with integer slack (41 laps left, 20 push laps/stint
+        // at 0.30 margin -> 19 push laps/stint, total 38 < 41): must NOT drop Stint 1 to 0% on L1!
+        let car_2s = CarSimState {
+            laps: 1,
+            fuel: 100.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root_2s = race(RaceLength::Laps { total: 42 }, dry(), vec![car_2s]);
+        let mut plan_cut = StintFuelPlan {
+            by_stint: std::collections::BTreeMap::from([(1, 4.0.into()), (2, 4.0.into())]),
+            stop_saving_when_banked: true,
+        };
+        let mv_cut = Move::StayOutSave {
+            goal: SaveGoal::CutStopAcrossRace,
+            plan: plan_cut.clone(),
+        };
+        let mut sim2 = Simulator::new(&cal, &dry_model, &forecast, &root_2s, &[medium()])
+            .with_fuel_profile(Some(test_fuel_profile()));
+        let mut st2 = root_2s.clone();
+        sim2.step_lap(&mut st2, &s, &mv_cut, &mut KeepDefault);
+        let pct2 = st2.cars[0].active_save.as_ref().map_or(0.0, |a| a.save_pct);
+        assert!(
+            (pct2 - 4.0).abs() < 1e-6,
+            "2-stint CutStopAcrossRace not yet banked across all stints must keep saving 4%, got {pct2}"
+        );
+
+        // Case 3: BridgeToEvent (stop_saving_when_banked = false) must NEVER auto-clear even when
+        // fuel covers remaining laps at push burn.
+        plan_cut.stop_saving_when_banked = false;
+        let mv_bridge = Move::StayOutSave {
+            goal: SaveGoal::BridgeToEvent,
+            plan: StintFuelPlan::single_stint(1, 5.0),
+        };
+        let mut sim3 = Simulator::new(&cal, &dry_model, &forecast, &root_final, &[medium()])
+            .with_fuel_profile(Some(test_fuel_profile()));
+        let mut st3 = root_final;
+        sim3.step_lap(&mut st3, &s, &mv_bridge, &mut KeepDefault);
+        let pct3 = st3.cars[0].active_save.as_ref().map_or(0.0, |a| a.save_pct);
+        assert!(
+            (pct3 - 5.0).abs() < 1e-6,
+            "BridgeToEvent must not drop saving when stop_saving_when_banked == false, got {pct3}"
+        );
+    }
+
+    #[test]
+    fn to_flag_fill_integrates_future_stint_multi_phase_schedule() {
+        use super::orders::{FuelPhase, PhaseBound, StintFuelSchedule};
+
+        let cal = cal_5l_burn();
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+        let car = CarSimState {
+            laps: 0,
+            fuel: 10.0,
+            tank: 110.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 21 }, dry(), vec![car]);
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(
+            2,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(10.0),
+                    bound: Some(PhaseBound::StintLaps(5)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        let box_to_flag = Move::BoxNow(PitServiceChoice::keep(FuelTarget::ToFlag));
+        let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
+            .with_orders(orders, 1)
+            .with_fuel_profile(Some(test_fuel_profile()));
+        let outcome = sim.simulate_from_root(&box_to_flag, &seed(1, &cal), &mut KeepDefault);
+        assert!(
+            !outcome.ran_dry && outcome.reached_flag,
+            "multi-phase ToFlag fill must reach the flag without running dry: {outcome:?}"
+        );
+        assert!(
+            outcome.our_later_stops.is_empty(),
+            "multi-phase ToFlag fill must not underfill and cause a late splash: {:?}",
+            outcome.our_later_stops
+        );
+    }
+
+    #[test]
+    fn default_policy_max_stay_accounts_for_later_saving_phase_during_opening_push() {
+        use super::orders::{FuelPhase, PhaseBound, StintFuelSchedule};
+
+        let cal = cal_5l_burn();
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+        let mut car = CarSimState {
+            laps: 0,
+            fuel: 94.5,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        for t in &mut car.tyres {
+            t.laps = 15.0;
+        }
+        let root = race(RaceLength::Laps { total: 20 }, dry(), vec![car]);
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(
+            1,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: Some(PhaseBound::StintLaps(3)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(10.0),
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
+            .with_orders(orders, 1)
+            .with_fuel_profile(Some(test_fuel_profile()));
+        let outcome = sim.simulate_from_root(&Move::StayOut, &seed(1, &cal), &mut KeepDefault);
+        assert!(
+            !outcome.ran_dry && outcome.reached_flag,
+            "opening push then save must reach the flag: {outcome:?}"
+        );
+        assert!(
+            outcome.our_later_stops.is_empty(),
+            "DefaultPolicy must see later saving phase in max_stay and avoid pitting during push laps: {:?}",
+            outcome.our_later_stops
+        );
+    }
+
+    #[test]
+    fn step_lap_resets_our_stint_start_lap_on_race_id_change() {
+        let cal = cal_5l_burn();
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+        let car = CarSimState {
+            laps: 5,
+            fuel: 50.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 20 }, dry(), vec![car]);
+        let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
+            .with_stint_start_lap(1);
+        let mut s1 = root.clone();
+        sim.step_lap(
+            &mut s1,
+            &seed(1, &cal),
+            &Move::BoxNow(PitServiceChoice::keep(FuelTarget::Full)),
+            &mut KeepDefault,
+        );
+        assert_eq!(sim.scratch.our_stint_start_lap, 6);
+        let mut s2 = root;
+        sim.step_lap(&mut s2, &seed(2, &cal), &Move::StayOut, &mut KeepDefault);
+        assert_eq!(
+            sim.scratch.our_stint_start_lap, 1,
+            "switching seed.race_id in step_lap must reset scratch.our_stint_start_lap"
         );
     }
 }

@@ -191,6 +191,8 @@ pub struct RaceNow {
     /// The pit window is open
     pub in_pit_window: bool,
     pub pit_stops: u32,
+    /// 1-based race lap on which our current stint started (`stints.start_lap`, `0` = default -> `1`)
+    pub stint_start_lap: u32,
     /// Current front/rear compounds reported for our car
     pub front_compound: Option<String>,
     pub rear_compound: Option<String>,

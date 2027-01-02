@@ -56,6 +56,13 @@ pub struct PulseSample {
     /// The cars next to the player in their class, in race order
     pub rival_ahead: Option<Rival>,
     pub rival_behind: Option<Rival>,
+    /// Class leader (P1) when the player is running P3 or lower in class
+    pub class_leader: Option<Rival>,
+    /// Whether the player is on the class leader's lead lap (`None` when unknown / assumed true)
+    pub on_lead_lap: Option<bool>,
+    /// Non-adjacent same-class rivals within ~15 s race gap of the player (excluding player,
+    /// `rival_ahead`, `rival_behind`, and `class_leader`)
+    pub nearby_class_rivals: Vec<NearbyRival>,
     pub track_limit_points_left: Option<i64>,
     pub incident_points: Option<f64>,
     pub max_incident_points: Option<f64>,
@@ -146,6 +153,15 @@ pub struct Rival {
     pub compound: Option<String>,
 }
 
+/// A non-adjacent same-class rival near the player in race gap (for pack pit-stop calls)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NearbyRival {
+    pub rival: Rival,
+    pub class_position: i64,
+    /// `true` when ahead of the player in class standings (`class_position < player_pos`)
+    pub ahead: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OffTrackLoss {
     /// When the player went off: its `off_track_since_s`
@@ -213,6 +229,10 @@ pub struct CommentaryThresholds {
     pub close_gap_s: f64,
     pub position_hold_s: f64,
     pub rival_stop_quiet_s: f64,
+    /// Max race gap (s) for announcing non-adjacent battle-pack rival pit entries
+    pub pack_pit_gap_s: f64,
+    /// Max race gap (s) for announcing the class leader (P1) pitting when running P3+
+    pub leader_pit_gap_s: f64,
     pub best_lap_improvement_s: f64,
     pub laps_between_bests: i64,
     pub steady_laps: usize,
@@ -275,6 +295,8 @@ impl Default for CommentaryThresholds {
             close_gap_s: 1.5,
             position_hold_s: 12.0,
             rival_stop_quiet_s: 30.0,
+            pack_pit_gap_s: 10.0,
+            leader_pit_gap_s: 60.0,
             best_lap_improvement_s: 0.15,
             laps_between_bests: 2,
             steady_laps: 4,
@@ -396,6 +418,28 @@ pub struct CommentaryMoment {
     pub priority_supersede: bool,
 }
 
+/// Role of a rival whose pit-lane entry is being reported
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PitRole {
+    Ahead,
+    Behind,
+    ClassLeader,
+    Pack { class_position: i64, ahead: bool },
+}
+
+impl PitRole {
+    fn is_priority_one(self) -> bool {
+        matches!(self, Self::Ahead | Self::Behind | Self::ClassLeader)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PittedCar {
+    vehicle: i64,
+    name: String,
+    role: PitRole,
+}
+
 /// A moment waiting to be handed over
 #[derive(Clone, Debug)]
 struct Raised {
@@ -405,7 +449,10 @@ struct Raised {
     text: String,
     /// The player's place, or the rival it's about: untrue once that has changed
     about: Option<i64>,
-    bypasses: bool,
+    bypasses_cooldown: bool,
+    bypasses_batch: bool,
+    /// Coalesced rivals for `MomentKind::RivalPitted`
+    pitted: Vec<PittedCar>,
 }
 
 /// How the gap to a rival goes from one green lap to the next
@@ -526,8 +573,10 @@ struct Session {
     place: Option<i64>,
     place_change: Option<PlaceChange>,
     last_pit_lap: Option<i64>,
-    /// The player's lap when a neighbour was last seen in the pit lane
+    /// The player's lap when a watched rival was last seen in the pit lane
     rival_pit_laps: HashMap<i64, i64>,
+    /// Last seen `in_pit_lane` state per watched rival vehicle_id (survives position shuffles)
+    rival_in_pit: HashMap<i64, bool>,
     rival_pit_called: HashMap<i64, f64>,
     last_unsafe_s: Option<f64>,
     /// The last two laps with an impact or damage in them (so a late-lap impact still within
@@ -637,7 +686,7 @@ impl PulseTracker {
             epoch: sample.epoch,
             session_time_s: sample.session_time_s,
             summary: unbracket(&texts.collect::<Vec<_>>().join("; ")),
-            bypasses_cooldown: raised.iter().any(|raised| raised.bypasses),
+            bypasses_cooldown: raised.iter().any(|raised| raised.bypasses_cooldown),
             allow_after_finish: kinds.contains(&MomentKind::ChequeredFlag),
             warning: kinds.iter().any(|kind| kind.warns(sample, t)),
             place: sample.class_position.filter(|_| placed),
@@ -663,11 +712,30 @@ impl Session {
         };
         session.mood.reset(sample.epoch);
         session.stint.stint = sample.stint;
+        session.record_watched_pit_states(sample);
         session
+    }
+
+    fn record_watched_pit_states(&mut self, s: &PulseSample) {
+        let mut current = HashMap::new();
+        for r in s
+            .rival_ahead
+            .iter()
+            .chain(&s.rival_behind)
+            .chain(&s.class_leader)
+            .chain(s.nearby_class_rivals.iter().map(|n| &n.rival))
+        {
+            current.insert(r.vehicle, r.in_pit_lane);
+            if r.in_pit_lane {
+                self.rival_pit_laps.insert(r.vehicle, s.lap);
+            }
+        }
+        self.rival_in_pit = current;
     }
 
     fn raise(&mut self, kind: MomentKind, s: &PulseSample, text: String) {
         let vehicle = |rival: &Option<Rival>| rival.as_ref().map(|rival| rival.vehicle);
+        let bypasses = matches!(kind, MomentKind::ChequeredFlag | MomentKind::FinalLapBattle);
         self.waiting.push(Raised {
             kind,
             at_s: s.session_time_s,
@@ -678,7 +746,9 @@ impl Session {
                 MomentKind::RivalClosing => vehicle(&s.rival_behind),
                 _ => None,
             },
-            bypasses: matches!(kind, MomentKind::ChequeredFlag | MomentKind::FinalLapBattle),
+            bypasses_cooldown: bypasses,
+            bypasses_batch: bypasses,
+            pitted: Vec::new(),
         });
     }
 
@@ -695,7 +765,13 @@ impl Session {
         if s.in_pit_lane {
             self.last_pit_lap = Some(s.lap);
         }
-        for rival in s.rival_ahead.iter().chain(&s.rival_behind) {
+        for rival in s
+            .rival_ahead
+            .iter()
+            .chain(&s.rival_behind)
+            .chain(&s.class_leader)
+            .chain(s.nearby_class_rivals.iter().map(|n| &n.rival))
+        {
             if rival.in_pit_lane {
                 self.rival_pit_laps.insert(rival.vehicle, s.lap);
             }
@@ -809,7 +885,9 @@ impl Session {
                 at_s: now,
                 text: "One track limit point left before a penalty".into(),
                 about: None,
-                bypasses: true,
+                bypasses_cooldown: true,
+                bypasses_batch: true,
+                pitted: Vec::new(),
             });
         }
 
@@ -880,35 +958,119 @@ impl Session {
 
     fn follow_rival_stops(&mut self, s: &PulseSample, quiet: QuietState, t: &CommentaryThresholds) {
         // After the leader's flag, a car in the pits is a car that finished
-        if s.is_over() {
+        if s.is_over() || s.lap <= 1 {
+            self.record_watched_pit_states(s);
             return;
         }
         let now = s.session_time_s;
-        let sides = [
-            (self.previous.rival_ahead.clone(), &s.rival_ahead, "ahead"),
-            (
-                self.previous.rival_behind.clone(),
-                &s.rival_behind,
-                "behind",
-            ),
-        ];
-        for (before, rival, side) in sides {
-            let (Some(before), Some(rival)) = (before, rival) else {
-                continue;
-            };
-            let entered =
-                before.vehicle == rival.vehicle && !before.in_pit_lane && rival.in_pit_lane;
-            if !entered {
+        let told = quiet.analyst_running
+            && within(quiet.recent_analyst_rival_stop_s, now, t.rival_stop_quiet_s);
+
+        let mut candidates: Vec<(&Rival, PitRole)> = Vec::new();
+        if let Some(r) = &s.rival_ahead {
+            candidates.push((r, PitRole::Ahead));
+        }
+        if let Some(r) = &s.rival_behind {
+            candidates.push((r, PitRole::Behind));
+        }
+        if s.class_position.is_some_and(|p| p >= 3)
+            && s.on_lead_lap != Some(false)
+            && let Some(r) = &s.class_leader
+            && r.gap_s
+                .is_some_and(|g| g.is_finite() && g <= t.leader_pit_gap_s)
+        {
+            candidates.push((r, PitRole::ClassLeader));
+        }
+        for n in &s.nearby_class_rivals {
+            if n.rival
+                .gap_s
+                .is_some_and(|g| g.is_finite() && g <= t.pack_pit_gap_s)
+            {
+                candidates.push((
+                    &n.rival,
+                    PitRole::Pack {
+                        class_position: n.class_position,
+                        ahead: n.ahead,
+                    },
+                ));
+            }
+        }
+
+        let mut newly_pitted: Vec<PittedCar> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (rival, role) in candidates {
+            if !seen.insert(rival.vehicle) {
                 continue;
             }
-            let again = (self.rival_pit_called.insert(rival.vehicle, now))
-                .is_some_and(|at| now - at < t.cooldown_s);
-            let told = quiet.analyst_running
-                && within(quiet.recent_analyst_rival_stop_s, now, t.rival_stop_quiet_s);
-            if s.lap > 1 && !again && !told {
-                let text = format!("{}, next car {side} in class, has just pitted", rival.name);
-                self.raise(MomentKind::RivalPitted, s, text);
+            let was_out = self.rival_in_pit.get(&rival.vehicle) == Some(&false);
+            if !(was_out && rival.in_pit_lane) {
+                continue;
             }
+            let again = self
+                .rival_pit_called
+                .get(&rival.vehicle)
+                .is_some_and(|&at| now - at < t.cooldown_s);
+            if again || told {
+                continue;
+            }
+            self.rival_pit_called.insert(rival.vehicle, now);
+            newly_pitted.push(PittedCar {
+                vehicle: rival.vehicle,
+                name: rival.name.clone(),
+                role,
+            });
+        }
+
+        self.record_watched_pit_states(s);
+
+        if newly_pitted.is_empty() {
+            return;
+        }
+        let any_p1 = newly_pitted.iter().any(|c| c.role.is_priority_one());
+        if let Some(existing) = self
+            .waiting
+            .iter_mut()
+            .find(|r| r.kind == MomentKind::RivalPitted)
+        {
+            if now - existing.at_s <= t.batch_s {
+                for car in newly_pitted {
+                    if !existing.pitted.iter().any(|c| c.vehicle == car.vehicle) {
+                        existing.pitted.push(car);
+                    }
+                }
+                if any_p1 && !existing.bypasses_cooldown {
+                    existing.bypasses_cooldown = true;
+                    existing.at_s = now;
+                }
+                existing.text = format_pitted(&existing.pitted);
+            } else if !existing.bypasses_cooldown {
+                // Stale cooldown-held Priority 2 pack entry: replace rather than piggybacking a
+                // long-past pack stop or inheriting its expired timestamp.
+                existing.at_s = now;
+                existing.bypasses_cooldown = any_p1;
+                existing.text = format_pitted(&newly_pitted);
+                existing.pitted = newly_pitted;
+            } else if any_p1 {
+                // Another Priority 1 car pitted while an earlier P1 call waited on `breathing`.
+                for car in newly_pitted {
+                    if !existing.pitted.iter().any(|c| c.vehicle == car.vehicle) {
+                        existing.pitted.push(car);
+                    }
+                }
+                existing.at_s = now;
+                existing.text = format_pitted(&existing.pitted);
+            }
+        } else {
+            let text = format_pitted(&newly_pitted);
+            self.waiting.push(Raised {
+                kind: MomentKind::RivalPitted,
+                at_s: now,
+                text,
+                about: None,
+                bypasses_cooldown: any_p1,
+                bypasses_batch: false,
+                pitted: newly_pitted,
+            });
         }
     }
 
@@ -1037,7 +1199,9 @@ impl Session {
                     at_s: s.session_time_s,
                     text: String::new(),
                     about: Some(rival.vehicle),
-                    bypasses: true,
+                    bypasses_cooldown: true,
+                    bypasses_batch: true,
+                    pitted: Vec::new(),
                 });
             }
         }
@@ -1379,9 +1543,29 @@ impl Session {
                 quiet.fuel_save_active && raised.kind == MomentKind::FuelMarginTight;
             now - raised.at_s <= keep && !finished && !suppressed_fuel && told(raised, s, t).is_some()
         });
-        let first = self.waiting.first()?.at_s;
-        let urgent = self.waiting.iter().any(|raised| raised.bypasses);
-        let supersedes = self.waiting.iter().any(|raised| raised.kind.supersedes());
+        let in_cooldown = now < self.quiet_until_s;
+        let first = self
+            .waiting
+            .iter()
+            .filter(|r| !in_cooldown || r.bypasses_cooldown)
+            .map(|r| r.at_s)
+            .reduce(f64::min)?;
+        let bypasses_batch = self
+            .waiting
+            .iter()
+            .filter(|r| !in_cooldown || r.bypasses_cooldown)
+            .any(|raised| raised.bypasses_batch);
+        let supersedes = self
+            .waiting
+            .iter()
+            .filter(|r| !in_cooldown || r.bypasses_cooldown)
+            .any(|raised| raised.kind.supersedes());
+        let pit_batch_wait = !bypasses_batch
+            && self
+                .waiting
+                .iter()
+                .filter(|r| !in_cooldown || r.bypasses_cooldown)
+                .any(|r| r.kind == MomentKind::RivalPitted && now - r.at_s < t.batch_s);
 
         let opening_lap = s.is_race() && s.lap <= 1;
         let stopped = s.under_fcy || s.phase.as_deref() == Some("stopped");
@@ -1392,16 +1576,26 @@ impl Session {
             || within(quiet.last_qa_finished_s, now, t.breathing_s);
         let handed_over =
             (self.handed_over).is_some_and(|(_, at, _)| within(Some(at), now, t.outcome_within_s));
-        let too_soon = now - first < t.batch_s || now < self.quiet_until_s;
-        if busy || breathing || (handed_over && !supersedes) || (too_soon && !urgent) {
+        let wait_batch = (now - first < t.batch_s && !bypasses_batch) || pit_batch_wait;
+        if busy || breathing || (handed_over && !supersedes) || wait_batch {
             return None;
         }
-        let mut raised = std::mem::take(&mut self.waiting);
+        let mut raised = if in_cooldown {
+            let (bypassing, deferred) = std::mem::take(&mut self.waiting)
+                .into_iter()
+                .partition(|r| r.bypasses_cooldown);
+            self.waiting = deferred;
+            bypassing
+        } else {
+            std::mem::take(&mut self.waiting)
+        };
         // A warning goes alone: short, and nothing in it out of date while it waits for a straight.
         // The rest waits its turn.
         if raised.iter().any(|raised| raised.kind.warns(s, t)) {
-            (raised, self.waiting) =
-                (raised.into_iter()).partition(|raised| raised.kind.warns(s, t));
+            let (warns, rest): (Vec<_>, Vec<_>) =
+                raised.into_iter().partition(|raised| raised.kind.warns(s, t));
+            raised = warns;
+            self.waiting.extend(rest);
         }
         raised.sort_by_key(|raised| raised.kind);
         raised.truncate(MAX_KINDS);
@@ -1410,6 +1604,48 @@ impl Session {
         }
         Some(raised)
     }
+}
+
+/// Formats one or more coalesced rival pit-lane entries cleanly for radio commentary.
+fn format_pitted(cars: &[PittedCar]) -> String {
+    if let [only] = cars {
+        return match only.role {
+            PitRole::Ahead => format!("{}, next car ahead in class, has just pitted", only.name),
+            PitRole::Behind => format!("{}, next car behind in class, has just pitted", only.name),
+            PitRole::ClassLeader => {
+                format!("{}, the class leader, has just pitted", only.name)
+            }
+            PitRole::Pack {
+                class_position,
+                ahead,
+            } => {
+                let side = if ahead { "ahead" } else { "behind" };
+                format!(
+                    "{}, P{class_position} {side} in your pack, has just pitted",
+                    only.name
+                )
+            }
+        };
+    }
+    let p1: Vec<&PittedCar> = cars.iter().filter(|c| c.role.is_priority_one()).collect();
+    let p2_count = cars.len() - p1.len();
+    if p1.is_empty() {
+        return format!("{p2_count} cars in your pack have just pitted");
+    }
+    let mut parts: Vec<String> = p1
+        .iter()
+        .map(|c| match c.role {
+            PitRole::Ahead => format!("{} ahead", c.name),
+            PitRole::Behind => format!("{} behind", c.name),
+            PitRole::ClassLeader => format!("{}, the class leader", c.name),
+            PitRole::Pack { .. } => unreachable!(),
+        })
+        .collect();
+    if p2_count > 0 {
+        let word = if p2_count == 1 { "car" } else { "cars" };
+        parts.push(format!("{p2_count} {word} in your pack"));
+    }
+    format!("{} have just pitted", parts.join(" and "))
 }
 
 /// What ran too hot over the last lap
@@ -2154,25 +2390,33 @@ mod tests {
 
     #[test]
     fn global_cooldown_applies_only_after_played_while_chequered_and_last_track_limit_bypass() {
+        let pack = |vehicle: i64, name: &str, pos: i64| NearbyRival {
+            rival: Rival {
+                vehicle,
+                name: name.into(),
+                gap_s: Some(4.0),
+                ..Rival::default()
+            },
+            class_position: pos,
+            ahead: pos < 5,
+        };
         let start = || {
             let mut run = Run::new("lmu", "race");
             run.s.track_limit_points_left = Some(3);
-            run.s.rival_ahead = rival(7, "Moreau", 30.0);
+            run.s.nearby_class_rivals = vec![pack(7, "Moreau", 3), pack(8, "Fischer", 7)];
             run.tick();
-            run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+            run.s.nearby_class_rivals[0].rival.in_pit_lane = true;
             let moment = run.wait(3).unwrap();
             (run, moment)
         };
         let next = |run: &mut Run| {
-            run.s.rival_behind = rival(8, "Fischer", 30.0);
-            run.tick();
-            run.s.rival_behind.as_mut().unwrap().in_pit_lane = true;
+            run.s.nearby_class_rivals[1].rival.in_pit_lane = true;
         };
 
         let (mut run, moment) = start();
         run.played(&moment);
         next(&mut run);
-        assert_eq!(run.wait(60), None, "a minute is too soon");
+        assert_eq!(run.wait(60), None, "a minute is too soon for Priority 2 pack call");
 
         let (mut run, moment) = start();
         let now = run.s.session_time_s;
@@ -2196,6 +2440,142 @@ mod tests {
         let flag = run.wait(2).expect("nor with the flag");
         assert_eq!(flag.kinds, [MomentKind::ChequeredFlag]);
         assert!(flag.bypasses_cooldown && flag.allow_after_finish && flag.priority_supersede);
+    }
+
+    #[test]
+    fn class_leader_pit_called_from_p3_within_60s_and_suppressed_when_far_or_lapped() {
+        // P3 on lead lap, P1 Rabin 20 s ahead -> called
+        let mut run = Run::new("lmu", "race");
+        run.s.class_position = Some(3);
+        run.s.on_lead_lap = Some(true);
+        run.s.class_leader = rival(10, "Rabin", 20.0);
+        run.tick();
+        run.s.class_leader.as_mut().unwrap().in_pit_lane = true;
+        let moment = run.wait(3).expect("P1 within 60 s on lead lap must be called");
+        assert_eq!(moment.kinds, [MomentKind::RivalPitted]);
+        assert!(moment.bypasses_cooldown);
+        assert!(
+            moment.summary.contains("Rabin, the class leader, has just pitted"),
+            "{}",
+            moment.summary
+        );
+
+        // P1 > 60 s ahead -> suppressed
+        let mut far = Run::new("lmu", "race");
+        far.s.class_position = Some(3);
+        far.s.on_lead_lap = Some(true);
+        far.s.class_leader = rival(10, "Rabin", 75.0);
+        far.tick();
+        far.s.class_leader.as_mut().unwrap().in_pit_lane = true;
+        assert_eq!(far.wait(5), None, "P1 > 60 s ahead must be suppressed");
+
+        // Lapped player -> suppressed even if gap < 60 s
+        let mut lapped = Run::new("lmu", "race");
+        lapped.s.class_position = Some(3);
+        lapped.s.on_lead_lap = Some(false);
+        lapped.s.class_leader = rival(10, "Rabin", 20.0);
+        lapped.tick();
+        lapped.s.class_leader.as_mut().unwrap().in_pit_lane = true;
+        assert_eq!(lapped.wait(5), None, "lapped player must not get P1 pit call");
+    }
+
+    #[test]
+    fn pack_rival_within_10s_called_and_outside_10s_ignored_without_position_shuffle_loss() {
+        let mut run = Run::new("lmu", "race");
+        run.s.class_position = Some(5);
+        run.s.nearby_class_rivals = vec![
+            NearbyRival {
+                rival: Rival {
+                    vehicle: 20,
+                    name: "Moreau".into(),
+                    gap_s: Some(6.0),
+                    ..Rival::default()
+                },
+                class_position: 3,
+                ahead: true,
+            },
+            NearbyRival {
+                rival: Rival {
+                    vehicle: 21,
+                    name: "Distant".into(),
+                    gap_s: Some(13.0),
+                    ..Rival::default()
+                },
+                class_position: 7,
+                ahead: false,
+            },
+        ];
+        run.tick();
+        // Position shuffles at pit entry (Moreau drops from P3 to P7 while entering pit lane)
+        run.s.nearby_class_rivals[0].class_position = 7;
+        run.s.nearby_class_rivals[0].ahead = false;
+        run.s.nearby_class_rivals[0].rival.in_pit_lane = true;
+        run.s.nearby_class_rivals[1].rival.in_pit_lane = true;
+        let moment = run.wait(3).expect("pack rival within 10 s must be called");
+        assert_eq!(moment.kinds, [MomentKind::RivalPitted]);
+        assert!(!moment.bypasses_cooldown, "pack-only call is Priority 2");
+        assert!(moment.summary.contains("Moreau"), "{}", moment.summary);
+        assert!(!moment.summary.contains("Distant"), "{}", moment.summary);
+    }
+
+    #[test]
+    fn priority1_rival_pitted_bypasses_global_cooldown_but_waits_batch_s_to_coalesce() {
+        let mut run = Run::new("lmu", "race");
+        run.s.class_position = Some(4);
+        run.s.on_lead_lap = Some(true);
+        run.s.class_leader = rival(10, "Rabin", 18.0);
+        run.s.nearby_class_rivals = vec![
+            NearbyRival {
+                rival: Rival {
+                    vehicle: 20,
+                    name: "PackA".into(),
+                    gap_s: Some(5.0),
+                    ..Rival::default()
+                },
+                class_position: 2,
+                ahead: true,
+            },
+            NearbyRival {
+                rival: Rival {
+                    vehicle: 21,
+                    name: "PackB".into(),
+                    gap_s: Some(6.0),
+                    ..Rival::default()
+                },
+                class_position: 6,
+                ahead: false,
+            },
+        ];
+        run.tick();
+
+        // PackA pits -> fires Priority 2 -> Played sets 90 s quiet_until_s
+        run.s.nearby_class_rivals[0].rival.in_pit_lane = true;
+        let m1 = run.wait(3).expect("PackA fires");
+        run.played(&m1);
+
+        // 5 s later (well inside 90 s cooldown), P1 Rabin pits: must NOT fire immediately at t+0.5 s
+        // because Priority 1 still waits batch_s = 1.5 s to coalesce simultaneous pitters!
+        run.s.session_time_s += 5.0;
+        run.s.class_leader.as_mut().unwrap().in_pit_lane = true;
+        assert_eq!(run.tick(), None, "Priority 1 RivalPitted must wait batch_s");
+
+        // 0.5 s later, PackB also pits -> coalesces into the same pending RivalPitted moment
+        run.s.session_time_s += 0.5;
+        run.s.nearby_class_rivals[1].rival.in_pit_lane = true;
+        assert_eq!(run.tick(), None, "still within 1.5 s batch_s");
+
+        // After batch_s (1.5 s from Rabin's entry), fires despite 90 s quiet_until_s
+        run.s.session_time_s += 1.2;
+        let m2 = run
+            .tick()
+            .expect("Priority 1 must bypass 90 s global cooldown once batch_s elapses");
+        assert!(m2.bypasses_cooldown);
+        assert!(
+            m2.summary
+                .contains("Rabin, the class leader and 1 car in your pack have just pitted"),
+            "got: {}",
+            m2.summary
+        );
     }
 
     #[test]
@@ -2745,11 +3125,13 @@ mod tests {
             pit_stops: 1,
             compound: None,
         });
-        assert_eq!(
-            run.wait(4),
-            None,
-            "rival in pit lane must not trigger FinalLapBattle"
-        );
+        if let Some(m) = run.wait(4) {
+            assert!(
+                !m.kinds.contains(&MomentKind::FinalLapBattle),
+                "rival in pit lane must not trigger FinalLapBattle: {m:?}"
+            );
+            run.played(&m);
+        }
 
         // Rival is on track within 1.5 s at time_left_s == 0.0 -> MUST fire FinalLapBattle,
         // phrased as "Time's up:" (never falsely claiming "Final lap:" when leader progress is unknown).
@@ -2879,5 +3261,119 @@ mod tests {
                 "lap-only race must not fire FinalLapBattle early on zero clock: {m:?}"
             );
         }
+    }
+
+    #[test]
+    fn rival_leaving_watch_window_and_reentering_in_pits_does_not_fire_stale_call() {
+        let mut run = Run::new("lmu", "race");
+        run.s.lap = 10;
+        run.s.class_position = Some(5);
+        run.s.nearby_class_rivals = vec![NearbyRival {
+            rival: rival(42, "Drifter", 8.0).unwrap(),
+            class_position: 3,
+            ahead: true,
+        }];
+        assert!(run.tick().is_none());
+
+        // Rival drifts outside watch window (absent from sample)
+        run.s.nearby_class_rivals.clear();
+        assert!(run.tick().is_none());
+
+        // Rival re-enters watch window ALREADY inside the pit lane -> must NOT fire "just pitted"
+        let mut pitted_drifter = rival(42, "Drifter", 6.0).unwrap();
+        pitted_drifter.in_pit_lane = true;
+        run.s.nearby_class_rivals = vec![NearbyRival {
+            rival: pitted_drifter,
+            class_position: 3,
+            ahead: true,
+        }];
+        assert!(
+            run.wait(4).is_none(),
+            "car re-entering watch window already in pits must not fire stale RivalPitted"
+        );
+    }
+
+    #[test]
+    fn stale_cooldown_pack_stop_does_not_piggyback_or_expire_priority_one_stop() {
+        let mut run = Run::new("lmu", "race");
+        run.s.lap = 12;
+        run.s.class_position = Some(4);
+        run.s.rival_ahead = rival(10, "AheadCar", 1.2);
+        run.s.nearby_class_rivals = vec![NearbyRival {
+            rival: rival(20, "PackCar", 7.0).unwrap(),
+            class_position: 2,
+            ahead: true,
+        }];
+        // Put radio into 90 s cooldown by playing a moment first
+        run.s.session_time_s = 100.0;
+        assert!(run.tick().is_none());
+        // Trigger a quick PB or simulate quiet_until_s via an earlier RivalPitted played at t=100
+        run.s.rival_behind = rival(30, "BehindCar", 1.0);
+        assert!(run.tick().is_none());
+        run.s.rival_behind.as_mut().unwrap().in_pit_lane = true;
+        let first = run.wait(4).expect("initial P1 pit call");
+        run.played(&first);
+
+        // Now inside 90 s cooldown: at +5 s, PackCar (P2) pits -> held under cooldown
+        run.s.session_time_s += 5.0;
+        run.s.nearby_class_rivals[0].rival.in_pit_lane = true;
+        assert!(run.tick().is_none());
+
+        // 20 s later (still inside cooldown, well past batch_s = 1.5 s): AheadCar (P1) pits.
+        // Must NOT fire immediately on same tick (needs batch_s = 1.5 s) and must NOT piggyback
+        // the 20-second-old PackCar stop!
+        run.s.session_time_s += 20.0;
+        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+        assert!(
+            run.tick().is_none(),
+            "P1 pit must wait batch_s = 1.5 s even after stale cooldown-held P2 entry"
+        );
+        let m = run.wait(3).expect("P1 pit must fire after batch_s");
+        assert!(
+            m.summary.contains("AheadCar") && !m.summary.contains("PackCar") && !m.summary.contains("pack"),
+            "P1 pit call must not piggyback stale 20 s old pack stop: {}",
+            m.summary
+        );
+    }
+
+    #[test]
+    fn priority_one_stop_during_cooldown_does_not_flush_unrelated_chatter() {
+        let mut run = Run::new("lmu", "race");
+        run.s.lap = 12;
+        run.s.class_position = Some(3);
+        run.s.rival_ahead = rival(10, "AheadCar", 1.2);
+        run.s.rival_behind = rival(30, "BehindCar", 1.0);
+        assert!(run.tick().is_none());
+        // Enter 90 s cooldown via BehindCar pit
+        run.s.rival_behind.as_mut().unwrap().in_pit_lane = true;
+        let first = run.wait(4).expect("initial P1 call");
+        run.played(&first);
+
+        // Queue a non-bypassing PersonalBest during cooldown
+        run.s.session_time_s += 5.0;
+        run.s.best_lap_s = Some(90.0);
+        run.s.lap = 13;
+        run.s.last_lap = Some(LapPulse {
+            lap: 12,
+            time_s: Some(90.0),
+            invalid: Some(false),
+            green: true,
+        });
+        assert!(run.tick().is_none());
+
+        // 5 s later, AheadCar (P1) pits during cooldown: must NOT flush PersonalBest and must
+        // wait batch_s from AheadCar's own pit timestamp.
+        run.s.session_time_s += 5.0;
+        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+        assert!(
+            run.tick().is_none(),
+            "P1 pit must wait its own batch_s despite older queued PB"
+        );
+        let m = run.wait(3).expect("P1 pit must fire");
+        assert_eq!(
+            m.kinds,
+            vec![MomentKind::RivalPitted],
+            "cooldown-bypassing P1 pit must not flush unrelated queued chatter: {m:?}"
+        );
     }
 }

@@ -4,7 +4,7 @@
 //! `extra_lap_prob`), driver strategy orders, and push-burn exit fill into one structure consumed
 //! by `stint now`, `autopit`, `FuelSaveTracker`, and the one-row `fuel_plan_now` SQLite table.
 
-use super::orders::{DriverStrategyOrders, StintFuelTarget, effective_burn};
+use super::orders::{DriverStrategyOrders, StintFuelSchedule, StintFuelTarget, effective_burn};
 use crate::engineer::tool::{LeaveLevel, ToFinish};
 
 /// Share of simulated races needing an extra lap above which `stint now` surfaces borderline risk.
@@ -23,8 +23,11 @@ pub struct FuelPlan {
     pub margin_laps: f64,
     /// Calibrated push burn per lap (L/lap or % VE/lap) — never contaminated by saving laps.
     pub push_burn: f64,
-    /// Planned burn per lap for the next stint after a stop (push burn for `Auto`/`Push`).
+    /// Planned burn per lap for the next stint after a stop (push burn for `Auto`/`Push`, or
+    /// opening-phase burn for multi-phase next-stint schedules; exit fills integrate per-lap).
     pub next_stint_burn: f64,
+    /// Full planned schedule for the next stint after a stop, used to integrate exit fill levels.
+    pub next_stint_schedule: StintFuelSchedule,
     /// Median integer remaining laps from the start of `root_lap` across simulated races.
     pub nominal_laps_to_flag: u32,
     /// High-quantile integer remaining laps (smallest lap count exceeded in < 15% of races),
@@ -46,6 +49,7 @@ pub struct FuelPlan {
 pub struct FuelPlanInput<'a> {
     pub at_s: f64,
     pub root_lap: u32,
+    pub root_stint_start_lap: u32,
     pub root_pit_stops: u32,
     pub uses_energy: bool,
     pub tank_capacity: f64,
@@ -121,13 +125,21 @@ impl FuelPlan {
             .unwrap_or(input.default_margin_laps);
 
         let current_stint = input.root_pit_stops.saturating_add(1);
-        let active_target = input
+        let root_stint_lap = input
+            .root_lap
+            .saturating_sub(input.root_stint_start_lap.max(1))
+            .saturating_add(1);
+        let (_, active_target) = input.orders.resolve_target_at(
+            current_stint,
+            input.root_lap,
+            root_stint_lap,
+            input.is_final_stint,
+        );
+        let next_stint_schedule = input
             .orders
-            .resolve_stint_target(current_stint, input.is_final_stint);
-        let next_target = input
-            .orders
-            .resolve_stint_target(current_stint.saturating_add(1), input.is_next_stint_final);
-        let next_stint_burn = effective_burn(next_target, input.push_burn);
+            .resolve_stint_schedule(current_stint.saturating_add(1), input.is_next_stint_final)
+            .clone();
+        let next_stint_burn = effective_burn(next_stint_schedule.resolve_at(1, 1).1, input.push_burn);
 
         let mut plan = Self {
             at_s: input.at_s,
@@ -138,6 +150,7 @@ impl FuelPlan {
             margin_laps,
             push_burn: input.push_burn,
             next_stint_burn,
+            next_stint_schedule,
             nominal_laps_to_flag,
             fill_laps_to_flag,
             extra_lap_prob,
@@ -163,7 +176,10 @@ impl FuelPlan {
         if laps_after_stop == 0 {
             Some(0.0)
         } else {
-            let raw = (f64::from(laps_after_stop) + self.margin_laps) * self.next_stint_burn;
+            let (laps_burn, final_lap_burn) =
+                self.next_stint_schedule
+                    .integrate_burn(1, laps_after_stop, self.push_burn);
+            let raw = laps_burn + self.margin_laps * final_lap_burn;
             raw.is_finite()
                 .then(|| raw.clamp(0.0, self.tank_capacity))
         }
@@ -292,6 +308,7 @@ mod tests {
         let plan = FuelPlan::build(FuelPlanInput {
             at_s: 4000.0,
             root_lap: 42,
+            root_stint_start_lap: 25,
             root_pit_stops: 1,
             uses_energy: false,
             tank_capacity: 75.0,
@@ -332,10 +349,11 @@ mod tests {
     fn exit_fill_uses_next_stint_push_burn_even_when_current_stint_is_saving() {
         let rem = vec![26_u32; 100]; // lap 30 in progress + 25 full laps after box
         let mut orders = DriverStrategyOrders::default();
-        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(6.0));
+        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(6.0).into());
         let plan = FuelPlan::build(FuelPlanInput {
             at_s: 3000.0,
             root_lap: 30,
+            root_stint_start_lap: 1,
             root_pit_stops: 0,
             uses_energy: false,
             tank_capacity: 75.0,
@@ -367,6 +385,7 @@ mod tests {
         let plan_dry = FuelPlan::build(FuelPlanInput {
             at_s: 2000.0,
             root_lap: 20,
+            root_stint_start_lap: 1,
             root_pit_stops: 0,
             uses_energy: false,
             tank_capacity: 100.0,
@@ -395,6 +414,7 @@ mod tests {
         let plan_rain = FuelPlan::build(FuelPlanInput {
             at_s: 2000.0,
             root_lap: 20,
+            root_stint_start_lap: 1,
             root_pit_stops: 0,
             uses_energy: false,
             tank_capacity: 100.0,
@@ -436,6 +456,7 @@ mod tests {
         let plan = FuelPlan::build(FuelPlanInput {
             at_s: 3000.0,
             root_lap: 30,
+            root_stint_start_lap: 16,
             root_pit_stops: 1,
             uses_energy: false,
             tank_capacity: 75.0,
@@ -457,5 +478,50 @@ mod tests {
         assert!(!plan.matches_live(1, 1, 3005.0)); // lap rolled back (new race)
         assert!(!plan.matches_live(1, 30, 100.0)); // session clock rolled back (new race)
         assert!(!plan.matches_live(1, 30, f64::NAN));
+    }
+
+    #[test]
+    fn exit_fill_integrates_multi_phase_next_stint_schedule() {
+        use super::super::orders::{FuelPhase, PhaseBound, StintFuelSchedule};
+        let rem = vec![21_u32; 50]; // 1 lap in progress + 20 full post-stop laps
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(
+            2,
+            StintFuelSchedule::phases(vec![
+                FuelPhase {
+                    target: StintFuelTarget::SavePct(10.0),
+                    bound: Some(PhaseBound::StintLaps(10)),
+                },
+                FuelPhase {
+                    target: StintFuelTarget::Push,
+                    bound: None,
+                },
+            ])
+            .unwrap(),
+        );
+        let plan = FuelPlan::build(FuelPlanInput {
+            at_s: 2000.0,
+            root_lap: 25,
+            root_stint_start_lap: 1,
+            root_pit_stops: 0,
+            uses_energy: false,
+            tank_capacity: 75.0,
+            push_burn: 2.5,
+            live_level: 3.0,
+            lap_fraction: 0.5,
+            simulated_remaining_laps: &rem,
+            orders: &orders,
+            is_final_stint: false,
+            is_next_stint_final: true,
+            default_margin_laps: 0.5,
+        })
+        .expect("FuelPlan must build");
+
+        let expected = 10.0 * 2.25 + 10.0 * 2.5 + 0.5 * 2.5;
+        let exit = plan.exit_level_to_finish.expect("exit fill");
+        assert!(
+            (exit - expected).abs() < 1e-6,
+            "got {exit:.4}, expected {expected:.4}"
+        );
     }
 }

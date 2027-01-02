@@ -343,7 +343,7 @@ impl Engineer {
 
     pub fn modify_orders<R>(
         &self,
-        f: impl FnOnce(&mut DriverStrategyOrders, u32, (u32, bool)) -> anyhow::Result<R>,
+        f: impl FnOnce(&mut DriverStrategyOrders, worker::LiveOrderContext) -> anyhow::Result<R>,
     ) -> anyhow::Result<R> {
         let Some(strategy) = &self.inner.shared.strategy else {
             anyhow::bail!("strategy orders are only available when the strategy engine is running");
@@ -365,6 +365,13 @@ impl Engineer {
             .strategy
             .as_ref()
             .map_or_else(DriverStrategyOrders::default, worker::Handle::orders)
+    }
+
+    pub fn orders_with_stint_start(&self) -> (DriverStrategyOrders, u32, u32) {
+        self.inner.shared.strategy.as_ref().map_or_else(
+            || (DriverStrategyOrders::default(), 1, 1),
+            worker::Handle::orders_with_stint_start,
+        )
     }
 
     #[cfg(test)]
@@ -394,7 +401,7 @@ impl Engineer {
     /// Brief mutex lock + non-blocking channel send.
     pub fn call_off_save(&self) {
         if let Some(strategy) = &self.inner.shared.strategy {
-            let _ = strategy.modify_orders(|orders, _, _| {
+            let _ = strategy.modify_orders(|orders, _| {
                 orders.accept_save_plan = false;
                 Ok(())
             });
@@ -406,11 +413,11 @@ impl Engineer {
     /// and clears auto-save adoption. Brief mutex lock + non-blocking channel send.
     pub fn backoff_stint_to_push(&self, stint: u32) {
         if let Some(strategy) = &self.inner.shared.strategy {
-            let _ = strategy.modify_orders(|orders, current_stint, _| {
-                if current_stint == stint {
+            let _ = strategy.modify_orders(|orders, ctx| {
+                if ctx.current_stint == stint {
                     orders
                         .stint_fuel
-                        .insert(stint, super::strategy::orders::StintFuelTarget::Push);
+                        .insert(stint, super::strategy::orders::StintFuelTarget::Push.into());
                 }
                 Ok(())
             });
@@ -864,7 +871,7 @@ pub use derived::{LeaveLevel, ToFinish};
 pub(crate) use derived::{call_boxes_now, call_text};
 #[cfg(test)]
 pub(crate) use derived::replay;
-pub(crate) use orders::easy_cant_adjust_strategy;
+pub(crate) use orders::{easy_cant_adjust_strategy, fuel_phases_schema};
 pub use orders::{AdjustStrategyTool, StintOnlyAdjustStrategyTool};
 pub use plan::ScorePlanTool;
 pub use progress::*;

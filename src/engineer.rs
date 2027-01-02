@@ -2449,7 +2449,7 @@ impl Engineer {
             return;
         }
         self.strategy.last_seq = Some(progress.seq);
-        let Some(race) = progress.race.clone() else {
+        let Some(mut race) = progress.race.clone() else {
             return;
         };
         self.strategy
@@ -2479,7 +2479,10 @@ impl Engineer {
             .fuel_plan()
             .filter(|p| p.matches_live(race.pit_stops, race.lap, race.session_time_s));
         let cal_snap = tool.calibration();
-        let orders = tool.orders();
+        let (orders, worker_stint, worker_stint_start_lap) = tool.orders_with_stint_start();
+        if worker_stint == race.pit_stops.saturating_add(1) {
+            race.stint_start_lap = worker_stint_start_lap.max(1);
+        }
         let uses_energy = fuel_plan
             .as_ref()
             .map(|p| p.uses_energy)
@@ -12062,6 +12065,7 @@ mod tests {
         let plan = FuelPlan::build(FuelPlanInput {
             at_s: 3000.0,
             root_lap: 30,
+            root_stint_start_lap: 1,
             root_pit_stops: 0,
             uses_energy: false,
             tank_capacity: 75.0,

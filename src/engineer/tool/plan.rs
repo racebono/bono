@@ -3,7 +3,11 @@
 //! in words. The input is the analyst's `score_custom_plan`'s (`analyst::plan`), its `service` read
 //! the same way, but for naming the rival by vehicle id, as Hard's snapshot does.
 
-use super::{Engineer, derived::custom_plan_text};
+use super::{
+    Engineer,
+    derived::custom_plan_text,
+    orders::{FuelPhaseArg, PhaseScope, parse_fuel_phases},
+};
 use crate::{
     engineer::strategy::{
         Move,
@@ -68,6 +72,7 @@ struct PlanArgs {
     service: Option<ServiceArgs>,
     save_pct: Option<f64>,
     target_burn: Option<f64>,
+    phases: Option<Vec<FuelPhaseArg>>,
 }
 
 #[derive(Deserialize)]
@@ -107,27 +112,37 @@ fn parse(input: &Value) -> Result<CustomPlan, String> {
             service: parse_service(args.service)?,
         },
     };
-    match (args.save_pct, args.target_burn) {
-        (Some(_), Some(_)) => Err("give at most one of save_pct or target_burn".into()),
-        (Some(pct), None) => {
+    match (args.save_pct, args.target_burn, args.phases) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+            Err("give at most one of save_pct, target_burn, or phases".into())
+        }
+        (Some(pct), None, None) => {
             if !pct.is_finite() || !(0.0..100.0).contains(&pct) {
                 return Err("save_pct must be between 0 and 100".into());
             }
             Ok(CustomPlan::WithFuelTarget {
                 plan: Box::new(base),
-                target: StintFuelTarget::SavePct(pct),
+                schedule: StintFuelTarget::SavePct(pct).into(),
             })
         }
-        (None, Some(burn)) => {
+        (None, Some(burn), None) => {
             if !burn.is_finite() || burn <= 0.0 {
                 return Err("target_burn must be > 0".into());
             }
             Ok(CustomPlan::WithFuelTarget {
                 plan: Box::new(base),
-                target: StintFuelTarget::TargetBurn(burn),
+                schedule: StintFuelTarget::TargetBurn(burn).into(),
             })
         }
-        (None, None) => Ok(base),
+        (None, None, Some(phases)) => {
+            let schedule = parse_fuel_phases(phases, PhaseScope::WhatIf)
+                .map_err(|e| e.to_string())?;
+            Ok(CustomPlan::WithFuelTarget {
+                plan: Box::new(base),
+                schedule,
+            })
+        }
+        (None, None, None) => Ok(base),
     }
 }
 
@@ -157,14 +172,14 @@ mod tests {
             parse(&json!({"plan": "stay_out", "save_pct": 4.0})),
             Ok(CustomPlan::WithFuelTarget {
                 plan: Box::new(CustomPlan::Move(Move::StayOut)),
-                target: StintFuelTarget::SavePct(4.0),
+                schedule: StintFuelTarget::SavePct(4.0).into(),
             })
         );
         assert_eq!(
             parse(&json!({"plan": "stay_out", "target_burn": 3.3})),
             Ok(CustomPlan::WithFuelTarget {
                 plan: Box::new(CustomPlan::Move(Move::StayOut)),
-                target: StintFuelTarget::TargetBurn(3.3),
+                schedule: StintFuelTarget::TargetBurn(3.3).into(),
             })
         );
         assert!(
@@ -254,5 +269,88 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("not a plan: "), "{error}");
+    }
+
+    #[test]
+    fn score_custom_plan_parses_phases_and_rejects_conflicts() {
+        use crate::engineer::strategy::orders::{FuelPhase, PhaseBound, StintFuelSchedule};
+
+        let parsed = parse(&json!({
+            "plan": "stay_out",
+            "phases": [
+                { "mode": "save_pct", "value": 8.0, "until_lap": 20 },
+                { "mode": "push" }
+            ]
+        }))
+        .expect("until_lap phases should parse");
+        assert_eq!(
+            parsed,
+            CustomPlan::WithFuelTarget {
+                plan: Box::new(CustomPlan::Move(Move::StayOut)),
+                schedule: StintFuelSchedule::Phases(vec![
+                    FuelPhase {
+                        target: StintFuelTarget::SavePct(8.0),
+                        bound: Some(PhaseBound::UntilRaceLap(20)),
+                    },
+                    FuelPhase {
+                        target: StintFuelTarget::Push,
+                        bound: None,
+                    },
+                ]),
+            }
+        );
+
+        let parsed_laps = parse(&json!({
+            "plan": "stay_out",
+            "phases": [
+                { "mode": "save_pct", "value": 8.0, "laps": 15 },
+                { "mode": "push" }
+            ]
+        }))
+        .expect("laps phases should parse");
+        assert_eq!(
+            parsed_laps,
+            CustomPlan::WithFuelTarget {
+                plan: Box::new(CustomPlan::Move(Move::StayOut)),
+                schedule: StintFuelSchedule::Phases(vec![
+                    FuelPhase {
+                        target: StintFuelTarget::SavePct(8.0),
+                        bound: Some(PhaseBound::StintLaps(15)),
+                    },
+                    FuelPhase {
+                        target: StintFuelTarget::Push,
+                        bound: None,
+                    },
+                ]),
+            }
+        );
+
+        // Reject phases mixed with save_pct or target_burn, or auto inside phases
+        assert!(
+            parse(&json!({
+                "plan": "stay_out",
+                "save_pct": 5.0,
+                "phases": [{ "mode": "push" }]
+            }))
+            .is_err()
+        );
+        assert!(
+            parse(&json!({
+                "plan": "stay_out",
+                "target_burn": 2.5,
+                "phases": [{ "mode": "push" }]
+            }))
+            .is_err()
+        );
+        assert!(
+            parse(&json!({
+                "plan": "stay_out",
+                "phases": [
+                    { "mode": "auto", "laps": 5 },
+                    { "mode": "push" }
+                ]
+            }))
+            .is_err()
+        );
     }
 }
